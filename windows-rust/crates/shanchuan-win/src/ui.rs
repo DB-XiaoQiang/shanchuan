@@ -1,0 +1,1104 @@
+use std::time::Duration;
+
+use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
+use shanchuan_core::exclusions::DirectoryExclusions;
+use shanchuan_core::i18n::{format_bytes, tr, tr_fmt, Language};
+use shanchuan_core::models::{
+    HistoryEntry, HistoryKind, NetworkMode, ReceiveConflictPolicy, ShortcutBinding,
+    TransferDirection, TransferLogLevel, TransferPhase, TransportMode, MOD_ALT, MOD_CONTROL,
+    MOD_SHIFT, MOD_WIN,
+};
+use shanchuan_core::network_policy::display_mode;
+
+use crate::app::{HistoryFilter, NavPage, ShanchuanApp};
+
+impl eframe::App for ShanchuanApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_background_events(ctx);
+
+        // Hide to tray instead of quitting when user clicks window X (on Windows with tray).
+        #[cfg(windows)]
+        if ctx.input(|i| i.viewport().close_requested()) && !self.should_quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        // Handle drag & drop files onto the window (External mode only).
+        let dropped: Vec<String> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.as_ref().map(|p| p.to_string_lossy().to_string()))
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.enqueue_paths(dropped);
+        }
+
+        // Left navigation sidebar
+        egui::SidePanel::left("nav_sidebar")
+            .resizable(false)
+            .exact_width(210.0)
+            .show(ctx, |ui| {
+                self.render_sidebar(ui);
+            });
+
+        // Main content area
+        egui::CentralPanel::default().show(ctx, |ui| match self.page {
+            NavPage::History => self.render_history_page(ui),
+            NavPage::Logs => self.render_logs_page(ui),
+            NavPage::Settings => self.render_settings_page(ui),
+        });
+
+        // Floating top-right transfer progress card
+        if self.settings.show_transfer_progress && self.progress.phase != TransferPhase::Idle {
+            self.render_progress_card(ctx);
+        }
+
+        // Resizable directory exclusion rules editor modal
+        if self.show_rules_modal {
+            self.render_rules_modal(ctx);
+        }
+
+        // Keep background polling and progress responsive without spinning CPU
+        let repaint_interval = if self.progress.phase.is_active() || self.receive_checking {
+            Duration::from_millis(120)
+        } else {
+            Duration::from_millis(500)
+        };
+        ctx.request_repaint_after(repaint_interval);
+    }
+}
+
+impl ShanchuanApp {
+    fn render_sidebar(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang();
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if let Some(tex) = &self.logo_texture {
+                ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(30.0)));
+            }
+            ui.vertical(|ui| {
+                ui.label(RichText::new(tr(lang, "app.name")).strong().size(18.0));
+                ui.label(
+                    RichText::new(tr_fmt(
+                        lang,
+                        "settings.version_label",
+                        &[env!("CARGO_PKG_VERSION")],
+                    ))
+                    .small()
+                    .weak(),
+                );
+            });
+        });
+
+        ui.add_space(12.0);
+        let (badge_bg, badge_fg) = match self.settings.network_mode {
+            NetworkMode::External => (Color32::from_rgb(28, 86, 158), Color32::WHITE),
+            NetworkMode::Internal => (Color32::from_rgb(22, 118, 72), Color32::WHITE),
+            NetworkMode::Unconfigured => (Color32::from_rgb(130, 88, 22), Color32::WHITE),
+        };
+        egui::Frame::new()
+            .fill(badge_bg)
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(display_mode(self.settings.network_mode, lang))
+                        .color(badge_fg)
+                        .strong(),
+                );
+            });
+
+        ui.add_space(14.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        for (page, key) in [
+            (NavPage::History, "nav.history"),
+            (NavPage::Logs, "nav.logs"),
+            (NavPage::Settings, "nav.settings"),
+        ] {
+            let selected = self.page == page;
+            if ui
+                .add_sized(
+                    [ui.available_width(), 34.0],
+                    egui::SelectableLabel::new(selected, RichText::new(tr(lang, key)).size(14.0)),
+                )
+                .clicked()
+            {
+                self.page = page;
+            }
+            ui.add_space(4.0);
+        }
+
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+            ui.add_space(8.0);
+            let privacy_label = if self.privacy_mode {
+                tr(lang, "action.privacy_on")
+            } else {
+                tr(lang, "action.privacy_off")
+            };
+            if ui
+                .add_sized([ui.available_width(), 28.0], egui::Button::new(privacy_label))
+                .clicked()
+            {
+                self.privacy_mode = !self.privacy_mode;
+            }
+
+            if self.settings.network_mode == NetworkMode::Internal {
+                ui.add_space(6.0);
+                let status_line = if self.progress.direction == TransferDirection::Download
+                    && self.progress.phase.is_active()
+                {
+                    if let Some(f) = self.progress.fraction {
+                        format!(
+                            "{} {:.0}%",
+                            self.progress.phase.label(lang),
+                            (f * 100.0).clamp(0.0, 100.0)
+                        )
+                    } else if self.progress.uploaded_bytes > 0 {
+                        format!(
+                            "{} ({})",
+                            self.progress.phase.label(lang),
+                            format_bytes(self.progress.uploaded_bytes)
+                        )
+                    } else {
+                        self.progress.phase.label(lang)
+                    }
+                } else if self.receive_checking {
+                    tr(lang, "receive.status_checking")
+                } else if let (Some(t), Some(s)) =
+                    (&self.last_receive_time, &self.last_receive_summary)
+                {
+                    tr_fmt(lang, "receive.last_check", &[t, s])
+                } else {
+                    tr(lang, "receive.status_idle")
+                };
+                ui.label(RichText::new(status_line).small().weak());
+            }
+        });
+    }
+
+    fn render_history_page(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang();
+
+        // Top toolbar
+        ui.horizontal_wrapped(|ui| {
+            if self.settings.network_mode == NetworkMode::External {
+                if ui.button(tr(lang, "action.send_files")).clicked() {
+                    if let Some(files) = rfd::FileDialog::new().pick_files() {
+                        let paths = files
+                            .into_iter()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .collect();
+                        self.enqueue_paths(paths);
+                    }
+                }
+                if ui.button(tr(lang, "action.send_folder")).clicked() {
+                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                        self.enqueue_paths(vec![folder.to_string_lossy().to_string()]);
+                    }
+                }
+            } else if self.settings.network_mode == NetworkMode::Internal
+                && ui
+                    .add_enabled(
+                        !self.receive_checking,
+                        egui::Button::new(tr(lang, "action.check_now")),
+                    )
+                    .clicked()
+            {
+                self.trigger_receive_check();
+            }
+
+            if self.active_token.is_some()
+                && ui.button(tr(lang, "action.cancel_transfer")).clicked()
+            {
+                self.cancel_all_transfers();
+            } else if self.receive_checking
+                && self.progress.direction == TransferDirection::Download
+                && self.progress.phase.is_active()
+                && ui.button(tr(lang, "action.cancel_receive")).clicked()
+            {
+                self.cancel_active_receive();
+            }
+
+            if !self.history.is_empty() && ui.button(tr(lang, "action.clear_history")).clicked() {
+                self.clear_history();
+            }
+        });
+
+        // Quick text send box (External mode)
+        if self.settings.network_mode == NetworkMode::External {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let edit = egui::TextEdit::singleline(&mut self.quick_text_input)
+                    .hint_text(tr(lang, "history.text_input_placeholder"))
+                    .desired_width(ui.available_width() - 100.0);
+                let resp = ui.add(edit);
+                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if (ui.button(tr(lang, "action.send_text")).clicked() || enter)
+                    && !self.quick_text_input.trim().is_empty()
+                {
+                    let text = std::mem::take(&mut self.quick_text_input);
+                    self.enqueue_text(text);
+                }
+            });
+            ui.label(RichText::new(tr(lang, "history.drop_hint")).small().weak());
+        }
+
+        ui.add_space(6.0);
+        // Search & filter bar
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.search_query)
+                    .hint_text(tr(lang, "filter.search_placeholder"))
+                    .desired_width(220.0),
+            );
+            for (filter, key) in [
+                (HistoryFilter::All, "filter.all"),
+                (HistoryFilter::Text, "filter.text"),
+                (HistoryFilter::File, "filter.file"),
+                (HistoryFilter::Image, "filter.image"),
+            ] {
+                if ui
+                    .selectable_label(self.history_filter == filter, tr(lang, key))
+                    .clicked()
+                {
+                    self.history_filter = filter;
+                }
+            }
+        });
+
+        ui.separator();
+
+        let query = self.search_query.trim().to_lowercase();
+        let filtered: Vec<HistoryEntry> = self
+            .history
+            .iter()
+            .filter(|e| {
+                let kind_ok = match self.history_filter {
+                    HistoryFilter::All => true,
+                    HistoryFilter::Text => e.kind == HistoryKind::Text,
+                    HistoryFilter::File => e.kind == HistoryKind::File,
+                    HistoryFilter::Image => e.kind == HistoryKind::Image,
+                };
+                if !kind_ok {
+                    return false;
+                }
+                query.is_empty() || e.title().to_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+
+        if filtered.is_empty() {
+            ui.add_space(24.0);
+            ui.label(RichText::new(tr(lang, "history.empty")).weak());
+            return;
+        }
+
+        let mut action_copy: Option<HistoryEntry> = None;
+        let mut action_resend: Option<HistoryEntry> = None;
+        let mut action_delete: Option<uuid::Uuid> = None;
+
+        ui.columns(2, |columns| {
+            // Left list
+            egui::ScrollArea::vertical()
+                .id_salt("history_list_scroll")
+                .show(&mut columns[0], |ui| {
+                    for entry in &filtered {
+                        let is_selected = self.selected_history_id == Some(entry.id);
+                        let title = if self.privacy_mode {
+                            tr(lang, "history.privacy_masked")
+                        } else {
+                            truncate_line(&entry.title(), 60)
+                        };
+                        let subtitle = format!(
+                            "{} · {}",
+                            entry.date.format("%m-%d %H:%M:%S"),
+                            entry.localized_status(lang)
+                        );
+                        let frame_fill = if is_selected {
+                            ui.visuals().selection.bg_fill
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let resp = egui::Frame::new()
+                            .fill(frame_fill)
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(RichText::new(title).strong());
+                                ui.label(RichText::new(subtitle).small().weak());
+                            })
+                            .response
+                            .interact(egui::Sense::click());
+                        if resp.clicked() {
+                            self.selected_history_id = Some(entry.id);
+                        }
+                        ui.add_space(2.0);
+                    }
+                });
+
+            // Right detail panel
+            let selected = self
+                .selected_history_id
+                .and_then(|id| self.history.iter().find(|e| e.id == id))
+                .cloned();
+            columns[1].vertical(|ui| {
+                if let Some(entry) = selected {
+                    ui.heading(tr(lang, "history.detail_title"));
+                    ui.label(format!(
+                        "{} · {}",
+                        entry.date.format("%Y-%m-%d %H:%M:%S"),
+                        entry.localized_status(lang)
+                    ));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button(tr(lang, "action.copy_to_clipboard")).clicked() {
+                            action_copy = Some(entry.clone());
+                        }
+                        if self.settings.network_mode == NetworkMode::External
+                            && ui.button(tr(lang, "action.resend")).clicked()
+                        {
+                            action_resend = Some(entry.clone());
+                        }
+                        if ui.button(tr(lang, "action.delete")).clicked() {
+                            action_delete = Some(entry.id);
+                        }
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("history_detail_scroll")
+                        .show(ui, |ui| {
+                            if self.privacy_mode {
+                                ui.label(RichText::new(tr(lang, "history.privacy_masked")).weak());
+                            } else if entry.kind == HistoryKind::Text {
+                                ui.label(&entry.content);
+                            } else {
+                                for p in &entry.paths {
+                                    ui.monospace(p);
+                                }
+                            }
+                        });
+                } else {
+                    ui.label(RichText::new(tr(lang, "history.select_hint")).weak());
+                }
+            });
+        });
+
+        if let Some(e) = action_copy {
+            self.copy_entry_to_clipboard(&e);
+        }
+        if let Some(e) = action_resend {
+            self.resend_entry(&e);
+        }
+        if let Some(id) = action_delete {
+            self.delete_entry(id);
+        }
+    }
+
+    fn render_logs_page(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang();
+        ui.horizontal(|ui| {
+            ui.heading(tr(lang, "nav.logs"));
+            if !self.logs.is_empty() && ui.button(tr(lang, "action.clear_logs")).clicked() {
+                self.clear_logs();
+            }
+        });
+        ui.separator();
+        if self.logs.is_empty() {
+            ui.label(RichText::new(tr(lang, "logs.empty")).weak());
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("logs_scroll")
+            .show(ui, |ui| {
+                for entry in &self.logs {
+                    let color = match entry.level {
+                        TransferLogLevel::Info => ui.visuals().text_color(),
+                        TransferLogLevel::Success => Color32::from_rgb(56, 178, 96),
+                        TransferLogLevel::Warning => Color32::from_rgb(224, 160, 40),
+                        TransferLogLevel::Error => Color32::from_rgb(225, 76, 76),
+                        TransferLogLevel::Cancelled => Color32::from_rgb(150, 150, 160),
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(entry.date.format("%H:%M:%S").to_string())
+                                .monospace()
+                                .small()
+                                .weak(),
+                        );
+                        ui.label(RichText::new(&entry.message).color(color));
+                    });
+                }
+            });
+    }
+
+    fn render_settings_page(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang();
+        let mut changed = false;
+
+        ui.horizontal(|ui| {
+            ui.heading(tr(lang, "nav.settings"));
+            if let Some((ok, msg)) = &self.autosave_message {
+                let color = if *ok {
+                    Color32::from_rgb(56, 178, 96)
+                } else {
+                    Color32::from_rgb(225, 76, 76)
+                };
+                ui.label(RichText::new(msg).color(color).small());
+            }
+        });
+        ui.separator();
+
+        egui::ScrollArea::vertical()
+            .id_salt("settings_scroll")
+            .show(ui, |ui| {
+                // 1. Language (immediate switch, never loses drafts or restarts transfers)
+                ui.label(RichText::new(tr(lang, "settings.section_general")).strong());
+                ui.horizontal(|ui| {
+                    ui.label(tr(lang, "settings.language"));
+                    if ui
+                        .selectable_label(lang == Language::ZhHans, tr(lang, "settings.language_zh"))
+                        .clicked()
+                    {
+                        self.set_language_immediately(Language::ZhHans);
+                    }
+                    if ui
+                        .selectable_label(lang == Language::En, tr(lang, "settings.language_en"))
+                        .clicked()
+                    {
+                        self.set_language_immediately(Language::En);
+                    }
+                });
+                ui.add_space(8.0);
+                ui.separator();
+
+                // 2. Network Location
+                ui.label(RichText::new(tr(lang, "settings.section_network")).strong());
+                ui.label(RichText::new(tr(lang, "settings.network_hint")).small().weak());
+                ui.horizontal(|ui| {
+                    ui.label(tr(lang, "settings.network_mode"));
+                    for (mode, key) in [
+                        (NetworkMode::Unconfigured, "mode.option.unconfigured"),
+                        (NetworkMode::Internal, "mode.option.internal"),
+                        (NetworkMode::External, "mode.option.external"),
+                    ] {
+                        if ui
+                            .radio_value(&mut self.draft.network_mode, mode, tr(lang, key))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+
+                // 3. FTP Server
+                ui.label(RichText::new(tr(lang, "settings.section_ftp")).strong());
+                egui::Grid::new("ftp_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label(tr(lang, "settings.host"));
+                        if ui.text_edit_singleline(&mut self.draft.host).changed() {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(tr(lang, "settings.port"));
+                        if ui.text_edit_singleline(&mut self.port_input).changed() {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(tr(lang, "settings.username"));
+                        if ui.text_edit_singleline(&mut self.draft.username).changed() {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(tr(lang, "settings.password"));
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut self.password).password(true))
+                            .changed()
+                        {
+                            self.password_dirty = true;
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(tr(lang, "settings.directory"));
+                        if ui.text_edit_singleline(&mut self.draft.directory).changed() {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(tr(lang, "settings.text_remote_name"));
+                        if ui
+                            .text_edit_singleline(&mut self.draft.text_remote_name)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(tr(lang, "settings.decrypt_prefix"));
+                        if ui
+                            .text_edit_singleline(&mut self.draft.decrypt_prefix)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
+                    });
+
+                if ui
+                    .checkbox(&mut self.draft.auto_decrypt, tr(lang, "settings.auto_decrypt"))
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                ui.horizontal(|ui| {
+                    let btn_label = if self.testing_connection {
+                        tr(lang, "action.testing_connection")
+                    } else {
+                        tr(lang, "action.test_connection")
+                    };
+                    if ui
+                        .add_enabled(!self.testing_connection, egui::Button::new(btn_label))
+                        .clicked()
+                    {
+                        self.start_connection_test();
+                    }
+                    if let Some((ok, msg)) = &self.connection_test_result {
+                        let color = if *ok {
+                            Color32::from_rgb(56, 178, 96)
+                        } else {
+                            Color32::from_rgb(225, 76, 76)
+                        };
+                        ui.label(RichText::new(msg).color(color));
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+
+                // 3.5 Relay Transport (Home / Remote Sending)
+                ui.label(RichText::new(tr(lang, "settings.section_relay")).strong());
+                ui.label(tr(lang, "settings.transport_mode"));
+                for (mode, key) in [
+                    (TransportMode::Direct, "settings.transport_direct"),
+                    (TransportMode::Auto, "settings.transport_auto"),
+                    (TransportMode::Relay, "settings.transport_relay"),
+                ] {
+                    if ui
+                        .radio_value(&mut self.draft.transport_mode, mode, tr(lang, key))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                }
+                egui::Grid::new("relay_settings_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label(tr(lang, "settings.relay_endpoint"));
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.draft.relay_endpoint)
+                                    .hint_text("https://relay.example.com"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(tr(lang, "settings.relay_token"));
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.relay_token).password(true),
+                            )
+                            .changed()
+                        {
+                            self.relay_token_dirty = true;
+                            changed = true;
+                        }
+                        ui.end_row();
+                    });
+                ui.label(RichText::new(tr(lang, "settings.relay_hint")).small().weak());
+
+                ui.add_space(8.0);
+                ui.separator();
+
+                // 4. Internal Receive Settings
+                ui.label(RichText::new(tr(lang, "settings.section_receive")).strong());
+                ui.horizontal(|ui| {
+                    ui.label(tr(lang, "settings.receive_directory"));
+                    if ui
+                        .text_edit_singleline(&mut self.draft.receive_directory)
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui.button(tr(lang, "action.browse")).clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.draft.receive_directory = dir.to_string_lossy().to_string();
+                            changed = true;
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(tr(lang, "settings.receive_interval"));
+                    if ui.text_edit_singleline(&mut self.interval_input).changed() {
+                        changed = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(tr(lang, "settings.receive_conflict_policy"));
+                for (policy, key) in [
+                    (
+                        ReceiveConflictPolicy::BatchSubdir,
+                        "settings.receive_conflict_batch",
+                    ),
+                    (
+                        ReceiveConflictPolicy::Overwrite,
+                        "settings.receive_conflict_overwrite",
+                    ),
+                    (
+                        ReceiveConflictPolicy::Rename,
+                        "settings.receive_conflict_rename",
+                    ),
+                ] {
+                    if ui
+                        .radio_value(&mut self.draft.receive_conflict_policy, policy, tr(lang, key))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                }
+                ui.label(
+                    RichText::new(tr(lang, "settings.receive_conflict_hint"))
+                        .small()
+                        .weak(),
+                );
+
+                ui.add_space(8.0);
+                ui.separator();
+
+                // 5. Directory Exclusions & Compression
+                ui.label(RichText::new(tr(lang, "settings.section_exclusions")).strong());
+                ui.label(
+                    RichText::new(tr(lang, "settings.exclusions_hint"))
+                        .small()
+                        .weak(),
+                );
+                let rule_count = DirectoryExclusions::parse(&self.draft.directory_exclusion_rules, lang)
+                    .map(|r| r.len())
+                    .unwrap_or(0);
+                ui.horizontal(|ui| {
+                    ui.label(tr_fmt(
+                        lang,
+                        "settings.exclusions_rule_count",
+                        &[&rule_count.to_string()],
+                    ));
+                    if ui.button(tr(lang, "action.expand_editor")).clicked() {
+                        self.show_rules_modal = true;
+                    }
+                });
+                if ui
+                    .add(
+                        egui::TextEdit::multiline(&mut self.draft.directory_exclusion_rules)
+                            .code_editor()
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.draft.fast_compression,
+                        tr(lang, "settings.fast_compression"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+
+                // 6. Shortcuts
+                ui.label(RichText::new(tr(lang, "settings.section_shortcuts")).strong());
+                if ui
+                    .checkbox(
+                        &mut self.draft.shortcuts.enabled,
+                        tr(lang, "settings.shortcuts_enabled"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if render_shortcut_editor(
+                    ui,
+                    &tr(lang, "settings.copy_shortcut"),
+                    &mut self.draft.shortcuts.copy,
+                    lang,
+                ) {
+                    changed = true;
+                }
+                if render_shortcut_editor(
+                    ui,
+                    &tr(lang, "settings.paste_shortcut"),
+                    &mut self.draft.shortcuts.paste,
+                    lang,
+                ) {
+                    changed = true;
+                }
+                ui.label(
+                    RichText::new(tr_fmt(
+                        lang,
+                        "settings.shortcut_status",
+                        &[self.shortcut_status()],
+                    ))
+                    .small()
+                    .weak(),
+                );
+
+                ui.add_space(8.0);
+                ui.separator();
+
+                // 7. Other general options
+                if ui
+                    .checkbox(
+                        &mut self.draft.show_transfer_progress,
+                        tr(lang, "settings.show_progress"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.draft.restore_on_resend,
+                        tr(lang, "settings.restore_on_resend"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.draft.start_with_windows,
+                        tr(lang, "settings.start_with_windows"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(tr(lang, "settings.ttl_days"));
+                    if ui.text_edit_singleline(&mut self.ttl_input).changed() {
+                        changed = true;
+                    }
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(tr_fmt(
+                        lang,
+                        "settings.data_dir",
+                        &[&self.data_root.to_string_lossy()],
+                    ))
+                    .small()
+                    .weak(),
+                );
+            });
+
+        if changed {
+            self.commit_settings_draft();
+        }
+    }
+
+    fn render_rules_modal(&mut self, ctx: &egui::Context) {
+        let lang = self.lang();
+        let mut open = self.show_rules_modal;
+        let mut changed = false;
+
+        egui::Window::new(tr(lang, "settings.exclusions_editor_title"))
+            .open(&mut open)
+            .resizable(true)
+            .default_size([560.0, 420.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(tr(lang, "settings.exclusions_hint"))
+                        .small()
+                        .weak(),
+                );
+                if let Err(err) =
+                    DirectoryExclusions::parse(&self.draft.directory_exclusion_rules, lang)
+                {
+                    ui.label(RichText::new(err).color(Color32::from_rgb(225, 76, 76)));
+                }
+                egui::ScrollArea::both()
+                    .max_height(ui.available_height() - 40.0)
+                    .show(ui, |ui| {
+                        if ui
+                            .add(
+                                egui::TextEdit::multiline(&mut self.draft.directory_exclusion_rules)
+                                    .code_editor()
+                                    .desired_rows(18)
+                                    .desired_width(f32::INFINITY),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(tr(lang, "action.done")).clicked() {
+                        self.show_rules_modal = false;
+                        changed = true;
+                    }
+                });
+            });
+
+        if !open {
+            self.show_rules_modal = false;
+        }
+        if changed {
+            self.commit_settings_draft();
+        }
+    }
+
+    fn render_progress_card(&mut self, ctx: &egui::Context) {
+        let lang = self.lang();
+        let is_download = self.progress.direction == TransferDirection::Download;
+        let card_title = if is_download {
+            tr(lang, "progress.card_title_receive")
+        } else {
+            tr(lang, "progress.card_title")
+        };
+        let phase_label = match (is_download, self.progress.phase) {
+            (true, TransferPhase::Completed) => tr(lang, "receive.phase_completed"),
+            (true, TransferPhase::Failed) => tr(lang, "receive.phase_failed"),
+            (true, TransferPhase::Cancelled) => tr(lang, "receive.phase_cancelled"),
+            (_, phase) => phase.label(lang),
+        };
+        let phase_color = match self.progress.phase {
+            TransferPhase::Completed => Color32::from_rgb(56, 178, 96),
+            TransferPhase::Failed => Color32::from_rgb(225, 76, 76),
+            TransferPhase::Cancelled | TransferPhase::Cancelling => Color32::from_gray(150),
+            _ => Color32::from_rgb(76, 158, 255),
+        };
+
+        egui::Area::new(egui::Id::new("floating_progress_card"))
+            .anchor(egui::Align2::RIGHT_TOP, [-16.0, 16.0])
+            .show(ctx, |ui| {
+                egui::Frame::window(ui.style())
+                    .corner_radius(CornerRadius::same(10))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_gray(70)))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(320.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(card_title).strong());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if self.progress.phase.is_terminal()
+                                        && ui.small_button("×").clicked()
+                                    {
+                                        self.progress.phase = TransferPhase::Idle;
+                                    }
+                                },
+                            );
+                        });
+                        if !self.progress.title.is_empty() {
+                            let display_title = if self.privacy_mode {
+                                tr(lang, "history.privacy_masked")
+                            } else {
+                                truncate_line(&self.progress.title, 38)
+                            };
+                            ui.label(RichText::new(display_title).strong());
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&phase_label).color(phase_color));
+                            if let Some(f) = self.progress.fraction {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(format!("{:.0}%", (f * 100.0).clamp(0.0, 100.0)));
+                                    },
+                                );
+                            }
+                        });
+
+                        let indeterminate = self.progress.phase.is_active()
+                            && self.progress.fraction.is_none();
+                        let bar_value = if indeterminate {
+                            0.35_f32
+                        } else {
+                            self.progress.fraction.unwrap_or(0.0) as f32
+                        };
+                        let mut bar = egui::ProgressBar::new(bar_value);
+                        if indeterminate {
+                            bar = bar.animate(true);
+                        }
+                        ui.add(bar);
+
+                        if self.progress.total_bytes > 0 {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} / {}",
+                                    format_bytes(self.progress.uploaded_bytes),
+                                    format_bytes(self.progress.total_bytes)
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                        } else if self.progress.uploaded_bytes > 0 {
+                            ui.label(
+                                RichText::new(format_bytes(self.progress.uploaded_bytes))
+                                    .small()
+                                    .weak(),
+                            );
+                        } else if self.progress.phase == TransferPhase::Preparing {
+                            ui.label(RichText::new(tr(lang, "progress.calculating")).small().weak());
+                        }
+
+                        if !self.progress.detail.is_empty() && !self.privacy_mode {
+                            ui.label(RichText::new(&self.progress.detail).small());
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let queue_text = if is_download {
+                                if self.progress.queued_count > 0 {
+                                    tr_fmt(
+                                        lang,
+                                        "progress.receive_remaining",
+                                        &[&self.progress.queued_count.to_string()],
+                                    )
+                                } else {
+                                    tr(lang, "progress.receive_no_remaining")
+                                }
+                            } else if self.progress.queued_count > 0 {
+                                tr_fmt(
+                                    lang,
+                                    "progress.queued",
+                                    &[&self.progress.queued_count.to_string()],
+                                )
+                            } else {
+                                tr(lang, "progress.no_queued")
+                            };
+                            ui.label(RichText::new(queue_text).small().weak());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if self.progress.phase.is_active() {
+                                        let cancel_label = if is_download {
+                                            tr(lang, "action.cancel_receive")
+                                        } else {
+                                            tr(lang, "action.cancel_transfer")
+                                        };
+                                        if ui
+                                            .add_enabled(
+                                                self.progress.phase != TransferPhase::Cancelling,
+                                                egui::Button::new(cancel_label),
+                                            )
+                                            .clicked()
+                                        {
+                                            if is_download {
+                                                self.cancel_active_receive();
+                                            } else {
+                                                self.cancel_all_transfers();
+                                            }
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+    }
+}
+
+fn render_shortcut_editor(
+    ui: &mut egui::Ui,
+    label: &str,
+    binding: &mut ShortcutBinding,
+    lang: Language,
+) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let mut ctrl = (binding.modifiers & MOD_CONTROL) != 0;
+        let mut alt = (binding.modifiers & MOD_ALT) != 0;
+        let mut shift = (binding.modifiers & MOD_SHIFT) != 0;
+        let mut win = (binding.modifiers & MOD_WIN) != 0;
+        if ui.checkbox(&mut ctrl, "Ctrl").changed() {
+            changed = true;
+        }
+        if ui.checkbox(&mut alt, "Alt").changed() {
+            changed = true;
+        }
+        if ui.checkbox(&mut shift, "Shift").changed() {
+            changed = true;
+        }
+        if ui.checkbox(&mut win, "Win").changed() {
+            changed = true;
+        }
+        if changed {
+            let mut m = 0;
+            if ctrl {
+                m |= MOD_CONTROL;
+            }
+            if alt {
+                m |= MOD_ALT;
+            }
+            if shift {
+                m |= MOD_SHIFT;
+            }
+            if win {
+                m |= MOD_WIN;
+            }
+            binding.modifiers = m;
+        }
+        egui::ComboBox::from_id_salt(label)
+            .selected_text(binding.display_name(lang))
+            .width(120.0)
+            .show_ui(ui, |ui| {
+                for vk in b'A'..=b'Z' {
+                    let ch = (vk as char).to_string();
+                    if ui
+                        .selectable_value(&mut binding.virtual_key, u32::from(vk), ch)
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                }
+            });
+    });
+    changed
+}
+
+fn truncate_line(text: &str, max_chars: usize) -> String {
+    let first = text.lines().next().unwrap_or("");
+    let count = first.chars().count();
+    if count <= max_chars {
+        first.to_string()
+    } else {
+        let s: String = first.chars().take(max_chars).collect();
+        format!("{s}…")
+    }
+}

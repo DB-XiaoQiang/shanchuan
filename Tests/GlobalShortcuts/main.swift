@@ -54,9 +54,12 @@ import CopyToolCore
         print("PASS shortcut commits once on release, preserves initial target, ignores repeat and duplicate release, resets cleanly")
         precondition(GlobalCopyPasteShortcuts.prefersKeyboardDispatch(bundleID: "com.jetbrains.intellij"))
         precondition(GlobalCopyPasteShortcuts.prefersKeyboardDispatch(bundleID: "com.jetbrains.intellij.ce"))
+        precondition(GlobalCopyPasteShortcuts.prefersKeyboardDispatch(bundleID: "ai.l0ng.openidea"))
+        precondition(GlobalCopyPasteShortcuts.isOpenIDEA(bundleID: "ai.l0ng.openidea"))
+        precondition(!GlobalCopyPasteShortcuts.isOpenIDEA(bundleID: "com.jetbrains.intellij"))
         precondition(!GlobalCopyPasteShortcuts.prefersKeyboardDispatch(bundleID: "com.apple.finder"))
         precondition(!GlobalCopyPasteShortcuts.prefersKeyboardDispatch(bundleID: nil))
-        print("PASS IDEA editions bypass menu traversal while Finder retains AX menu dispatch")
+        print("PASS IDEA and OpenIDEA bypass menu traversal while Finder retains AX menu dispatch")
         typealias Item = GlobalCopyPasteShortcuts.MenuItemMetadata
         func item(_ character: String? = nil, key: Int? = nil, modifiers: Int? = 0,
                   enabled: Bool = true, press: Bool = true) -> Item {

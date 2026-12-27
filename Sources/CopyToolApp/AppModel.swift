@@ -10,6 +10,7 @@ import Combine
     @Published var entries: [HistoryEntry] = []
     @Published var preferences = AppPreferences()
     @Published var password = ""
+    @Published var relayToken = ""
     @Published var privacy = false
     @Published var search = ""
     @Published var filter: HistoryEntry.Kind?
@@ -56,11 +57,13 @@ import Combine
         set { shortcutStatusSource = .verbatim(newValue) }
     }
     @Published var shortcutPermissionGranted = false
+    @Published var shortcutFailureFeedback: ShortcutFailureFeedback?
     private var shortcutActivationObserver: AnyCancellable?
     private lazy var shortcutService = GlobalCopyPasteShortcuts(
         onStatus: { _ in },
         onCopyReady: { [weak self] count in self?.captureClipboardForShortcut(expectedChangeCount: count) },
-        onLocalizedStatus: { [weak self] origin in self?.recordShortcutStatus(origin) }
+        onLocalizedStatus: { [weak self] origin in self?.recordShortcutStatus(origin) },
+        onDirectFilesReady: { [weak self] urls in self?.captureDirectFilesForShortcut(urls) }
     )
     let repository: HistoryRepository
     private let logRepository: TransferLogRepository
@@ -68,11 +71,14 @@ import Combine
     private let readPassword: () -> String
     private let writePassword: (String) throws -> Void
     private var persistedPassword = ""
+    private let readRelayToken: () -> String
+    private let writeRelayToken: (String) throws -> Void
+    private var persistedRelayToken = ""
     private var failureNoticePolicy = SendFailureNoticePolicy()
     private let sendFailureNotice: (SendFailureNotice) -> Void
     private let worker = DispatchQueue(label: "local.copytool.upload")
     private let transfer = FTPTransfer()
-    private var tasks: [(HistoryEntry, AppPreferences, String)] = []
+    private var tasks: [(HistoryEntry, AppPreferences, String, String)] = []
     private var running = false
     private var cancelling = false
     private var activeTransferToken: UUID?
@@ -97,6 +103,8 @@ import Combine
 
     init(root: URL? = nil, readPassword: (() -> String)? = nil,
          writePassword: ((String) throws -> Void)? = nil,
+         readRelayToken: (() -> String)? = nil,
+         writeRelayToken: ((String) throws -> Void)? = nil,
          sendFailureNotice: ((SendFailureNotice) -> Void)? = nil,
          runtimeProfile: AppRuntimeProfile = .production) {
         self.runtimeProfile = runtimeProfile
@@ -107,10 +115,17 @@ import Combine
                 guard value.isEmpty else { throw NSError(domain: "ShanchuanUpdateTest", code: 1,
                     userInfo: [NSLocalizedDescriptionKey: L10n.text("独立更新测试不保存 FTP 密码。")] ) }
             }
+            self.readRelayToken = { "" }
+            self.writeRelayToken = { value in
+                guard value.isEmpty else { throw NSError(domain: "ShanchuanUpdateTest", code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: L10n.text("独立更新测试不保存中继认证令牌。")] ) }
+            }
         } else {
             self.sendFailureNotice = sendFailureNotice ?? (root == nil ? { FailureNotifications.shared.send($0) } : { _ in })
             self.readPassword = readPassword ?? PasswordVault.read
             self.writePassword = writePassword ?? PasswordVault.write
+            self.readRelayToken = readRelayToken ?? PasswordVault.readRelayToken
+            self.writeRelayToken = writeRelayToken ?? PasswordVault.writeRelayToken
         }
         let base = root ?? runtimeProfile.dataRoot
         logRepository = TransferLogRepository(root: base)
@@ -122,9 +137,16 @@ import Combine
             entries = repository.prune(try repository.load(), days: preferences.ttlDays)
             try repository.save(entries)
         } catch { messageSource = L10n.snapshotCompose("读取本地数据失败：%@", .literal(error.localizedDescription)) }
-        // Password is read only when needed; first launch never requests keychain access.
+        // Credentials are read only when needed; first launch never requests keychain access.
         if !preferences.host.isEmpty { password = self.readPassword(); messageSource = L10n.snapshot("FTP 已配置 · 等待发送") }
+        if preferences.transportMode != .direct || !preferences.relayEndpoint.isEmpty {
+            relayToken = self.readRelayToken()
+            if preferences.host.isEmpty && !preferences.relayEndpoint.isEmpty {
+                messageSource = L10n.snapshot("FTP 已配置 · 等待发送")
+            }
+        }
         persistedPassword = password
+        persistedRelayToken = relayToken
         loadTransferLogs()
         if runtimeProfile.isUpdateTest {
             // 本地规则等配置仍可编辑，但合成地址永远不会被用于连接。
@@ -197,7 +219,7 @@ import Combine
         logSnapshot(source, level: level)
     }
     private func logSnapshot(_ source: L10n.Snapshot, level: TransferLogEntry.Level = .info) {
-        let safeSource = source.sanitized(secrets: Set([password, persistedPassword]).filter { !$0.isEmpty }.sorted { $0.count > $1.count },
+        let safeSource = source.sanitized(secrets: Set([password, persistedPassword, relayToken, persistedRelayToken]).filter { !$0.isEmpty }.sorted { $0.count > $1.count },
                                           singleLine: true, maximumLength: 2048)
         let safeText = safeSource.rendered
         messageSource = safeSource
@@ -206,6 +228,9 @@ import Combine
         updateLogText()
         saveTransferLogs()
         if let notice = failureNoticePolicy.notice(for: safeText, level: level) { sendFailureNotice(notice) }
+        if SendFailureNoticePolicy.isShortcutOrCaptureFailure(safeText) {
+            shortcutFailureFeedback = ShortcutFailureFeedback(detail: safeSource)
+        }
     }
     private func loadTransferLogs() {
         do {
@@ -245,7 +270,7 @@ import Combine
     }
     private func sanitizedLogMessage(_ text: String) -> String {
         var value = text
-        for secret in Set([password, persistedPassword]).filter({ !$0.isEmpty }).sorted(by: { $0.count > $1.count }) {
+        for secret in Set([password, persistedPassword, relayToken, persistedRelayToken]).filter({ !$0.isEmpty }).sorted(by: { $0.count > $1.count }) {
             value = value.replacingOccurrences(of: secret, with: L10n.text("[已隐藏]"))
         }
         value = value.components(separatedBy: .controlCharacters).joined(separator: " ")
@@ -267,26 +292,41 @@ import Combine
         do { try repository.save(entries) } catch { logSnapshot(L10n.snapshotFormat("保存历史失败：%@", String(describing: error.localizedDescription)), level: .error) }
     }
     @discardableResult func saveSettings(preferences candidate: AppPreferences? = nil,
-                                       password candidatePassword: String? = nil) -> Bool {
+                                       password candidatePassword: String? = nil,
+                                       relayToken candidateRelayToken: String? = nil) -> Bool {
         settingsError = ""
         let values = candidate ?? preferences
         let secret = candidatePassword ?? password
+        let token = candidateRelayToken ?? relayToken
         if let issue = values.validationError { settingsErrorSource = L10n.capture(issue); return false }
         let oldSecret = persistedPassword
+        let oldToken = persistedRelayToken
         var passwordWritten = false
+        var tokenWritten = false
         do {
             let data = try JSONEncoder().encode(values)
             if secret != oldSecret { try writePassword(secret); passwordWritten = true }
+            if token != oldToken { try writeRelayToken(token); tokenWritten = true }
             try data.write(to: root.appendingPathComponent("preferences.json"), options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: root.appendingPathComponent("preferences.json").path)
             preferences = values; password = secret; persistedPassword = secret
+            relayToken = token; persistedRelayToken = token
             entries = repository.prune(entries, days: values.ttlDays)
             persist(); logSnapshot(L10n.snapshot("配置已自动保存"))
             return true
         } catch {
+            var restoreFailed = false
             if passwordWritten {
-                do { try writePassword(oldSecret) }
-                catch { settingsErrorSource = L10n.snapshot("配置保存失败，密码恢复也未完成，请重新检查 FTP 密码"); return false }
+                do { try writePassword(oldSecret) } catch { restoreFailed = true }
+            }
+            if tokenWritten {
+                do { try writeRelayToken(oldToken) } catch { restoreFailed = true }
+            }
+            if restoreFailed {
+                settingsErrorSource = tokenWritten
+                    ? L10n.snapshot("配置保存失败，凭据恢复也未完成，请重新检查密码与中继令牌")
+                    : L10n.snapshot("配置保存失败，密码恢复也未完成，请重新检查 FTP 密码")
+                return false
             }
             settingsError = error.localizedDescription
             return false
@@ -328,7 +368,14 @@ import Combine
         guard allowsBusinessTransfers else { return }
         guard !running, tasks.isEmpty else { logSnapshot(L10n.snapshot("请等待当前传输完成后再发送验证样例")); return }
         if let issue = preferences.validationError { logSnapshot(L10n.snapshot("未发送验证样例：").appending(L10n.capture(issue)), level: .error); return }
-        guard !password.isEmpty else { logSnapshot(L10n.snapshot("未发送验证样例：FTP 密码缺失"), level: .error); return }
+        if preferences.transportMode != .relay {
+            guard !password.isEmpty else { logSnapshot(L10n.snapshot("未发送验证样例：FTP 密码缺失"), level: .error); return }
+        }
+        if preferences.transportMode != .direct {
+            guard !relayToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                logSnapshot(L10n.snapshot("未发送验证样例：中继认证令牌缺失"), level: .error); return
+            }
+        }
         do {
             let formatter = DateFormatter(); formatter.dateFormat = "yyyyMMdd-HHmmss"; formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
             let runID = "rea-copytool-" + formatter.string(from: Date()) + "-" + UUID().uuidString.prefix(8).lowercased()
@@ -362,6 +409,15 @@ import Combine
         guard allowsBusinessTransfers else { return }
         let pb = NSPasteboard.general
         captureClipboard(pb, expectedChangeCount: expectedChangeCount)
+    }
+    func captureDirectFilesForShortcut(_ urls: [URL]) {
+        guard allowsBusinessTransfers else { return }
+        let localURLs = urls.filter(\.isFileURL)
+        guard !localURLs.isEmpty else {
+            logSnapshot(L10n.snapshot("自定义复制未发送：剪贴板中没有支持的文本、图片或文件"), level: .warning)
+            return
+        }
+        addFiles(localURLs, automatic: false)
     }
     private func captureClipboard(_ pb: NSPasteboard, expectedChangeCount: Int) {
         guard pb.changeCount == expectedChangeCount else {
@@ -433,8 +489,18 @@ import Combine
         guard allowsBusinessTransfers else { logSnapshot(L10n.snapshot("独立更新测试不执行普通 FTP 传输")); return }
         guard !updateInstallationIsCommitting else { logSnapshot(L10n.snapshot("正在安装更新，请稍后再发送"), level: .warning); return }
         if let issue = preferences.validationError { logSnapshot(L10n.snapshotFormat("未发送：%@", String(describing: issue)), level: .error); return }
-        guard !password.isEmpty else { logSnapshot(L10n.snapshot("未发送：请在设置中填写密码"), level: .error); return }
-        tasks.append((entry, preferences, password)); queued = tasks.count
+        if preferences.transportMode != .relay {
+            guard !password.isEmpty else { logSnapshot(L10n.snapshot("未发送：请在设置中填写密码"), level: .error); return }
+        }
+        if preferences.transportMode != .direct {
+            guard !relayToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                logSnapshot(L10n.snapshot("未发送：请在设置中填写中继认证令牌"), level: .error); return
+            }
+            if RelayEndpointValidation.validateToken(relayToken) != nil {
+                logSnapshot(L10n.snapshot("未发送：中继认证令牌不能包含空白或控制字符"), level: .error); return
+            }
+        }
+        tasks.append((entry, preferences, password, relayToken)); queued = tasks.count
         transferSnapshot.queuedCount = queued
         logSnapshot(L10n.snapshotCompose("已加入发送队列：%@ · 等待 %@ 项", .snapshot(transferSubjectSnapshot(entry)), .literal(String(queued))))
         updateStatus(entry.id, "等待发送"); beginNext()
@@ -445,7 +511,8 @@ import Combine
     func beginNext() {
         guard allowsBusinessTransfers else { return }
         guard !running, !tasks.isEmpty else { return }
-        let (entry, config, secret) = tasks.removeFirst(); queued = tasks.count
+        let (entry, config, secret, tokenSecret) = tasks.removeFirst(); queued = tasks.count
+        shortcutFailureFeedback = nil
         running = true; cancelling = false
         transferTitleSource = entry.kind == .text ? L10n.snapshot("文本") : .verbatim(entry.title)
         activeTransfer = transferTitleSource.rendered; progress = 0
@@ -459,6 +526,7 @@ import Combine
         transferDetailSource = L10n.snapshot("正在准备文件…")
         updateStatus(entry.id, "发送中")
         let ftp = FTPSettings(host: config.host, port: config.port, username: config.username, password: secret, directory: config.directory)
+        let relay = RelaySettings(endpoint: config.relayEndpoint, token: tokenSecret, directory: config.directory)
         let transfer = self.transfer
         transfer.resetCancellation()
         worker.async { [self] in
@@ -475,6 +543,15 @@ import Combine
                     Int64(try upload.file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
                 }
                 let byteProgress = TransferByteProgress(fileSizes: sizes)
+                let route: TransferRoute
+                switch config.transportMode {
+                case .direct:
+                    route = .direct
+                case .relay:
+                    route = .relay
+                case .auto:
+                    route = RelayConnectionProbe.isDirectFTPReachable(host: config.host, port: config.port, timeoutSeconds: 2.0) ? .direct : .relay
+                }
                 DispatchQueue.main.sync {
                     MainActor.assumeIsolated {
                         guard self.activeTransferToken == token, !self.cancelling else { return }
@@ -487,11 +564,17 @@ import Combine
                         }
                         let exclusions = plan.excludedItemCount > 0 ? L10n.format(" · 已排除 %@ 项（目录按 1 项计）", String(describing: plan.excludedItemCount)) : ""
                         self.logSnapshot(L10n.snapshotCompose("准备完成：%@ · %@%@ · 任务 %@", .snapshot(subjectSource), .literal(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)), .localized(exclusions), .literal(attempt)))
+                        if route == .relay {
+                            if config.transportMode == .auto {
+                                self.logSnapshot(L10n.snapshotFormat("直连 FTP 不可达，已自动切换至 HTTPS 中继传输 · 任务 %@", attempt))
+                            } else {
+                                self.logSnapshot(L10n.snapshotFormat("正在通过 HTTPS 中继传输 · 任务 %@", attempt))
+                            }
+                        }
                     }
                 }
                 for (index, upload) in plan.files.enumerated() {
                     try transfer.checkCancellation()
-                    var destination = ftp; destination.directory = upload.directory
                     let publishing = entry.kind != .text && index == plan.files.count - 1
                     let itemName = entry.paths.indices.contains(index) ? URL(fileURLWithPath: entry.paths[index]).lastPathComponent : ""
                     DispatchQueue.main.sync {
@@ -501,15 +584,22 @@ import Combine
                             self.logSnapshot(L10n.snapshotCompose("%@：%@ · 第 %@/%@ 项 · 任务 %@", .localized(stage), .snapshot(subjectSource), .literal(String(index + 1)), .literal(String(plan.files.count)), .literal(attempt)))
                         }
                     }
-                    try transfer.upload(file: upload.file, remoteName: upload.remoteName, settings: destination) { value in
+                    let onProgress: @Sendable (Double) -> Void = { value in
                         let values = byteProgress.update(fileIndex: index, fraction: value)
                         Task { @MainActor in
                             self.reportTransferProgress(token: token, fileIndex: index, values: values,
                                 itemName: itemName, publishing: publishing)
                         }
                     }
+                    switch route {
+                    case .direct:
+                        var destination = ftp; destination.directory = upload.directory
+                        try transfer.upload(file: upload.file, remoteName: upload.remoteName, settings: destination, progress: onProgress)
+                    case .relay:
+                        try transfer.uploadViaRelay(file: upload.file, directory: upload.directory, remoteName: upload.remoteName, relay: relay, progress: onProgress)
+                    }
                 }
-                Task { @MainActor in self.finish(entry, error: nil, token: token) }
+                Task { @MainActor in self.finish(entry, error: nil, token: token, route: route) }
             } catch FTPTransferError.cancelled {
                 Task { @MainActor in self.finish(entry, error: nil, token: token, wasCancelled: true) }
             } catch { Task { @MainActor in self.finish(entry, error: error.localizedDescription, token: token) } }
@@ -530,7 +620,7 @@ import Combine
         transferDetailSource = publishing ? L10n.snapshot("正在完成投递…") : L10n.snapshot("正在上传…")
         transferSnapshot.detail = transferDetailSource.rendered
     }
-    func finish(_ entry: HistoryEntry, error: String?, token: UUID, wasCancelled: Bool = false) {
+    func finish(_ entry: HistoryEntry, error: String?, token: UUID, wasCancelled: Bool = false, route: TransferRoute = .direct) {
         guard running, activeTransferToken == token else { return }
         let cancelled = cancelling || wasCancelled
         let succeeded = !cancelled && error == nil
@@ -538,7 +628,8 @@ import Combine
         activeTransferToken = nil
         transferSnapshot.phase = cancelled ? .cancelled : (succeeded ? .completed : .failed)
         transferSnapshot.queuedCount = queued
-        transferDetailSource = cancelled ? L10n.snapshot("传输已取消") : (succeeded ? L10n.snapshot("FTP 上传完成") : L10n.snapshot("请在传输日志查看原因"))
+        let successLabel = route == .relay ? L10n.snapshot("中继上传完成") : L10n.snapshot("FTP 上传完成")
+        transferDetailSource = cancelled ? L10n.snapshot("传输已取消") : (succeeded ? successLabel : L10n.snapshot("请在传输日志查看原因"))
         transferSnapshot.detail = transferDetailSource.rendered
         if succeeded {
             transferSnapshot.fraction = 1
@@ -546,7 +637,7 @@ import Combine
         }
         let state = cancelled ? "已取消" : (succeeded ? "已发送" : "发送失败")
         updateStatus(entry.id, state)
-        let result = cancelled ? L10n.text("传输已取消") : (succeeded ? L10n.text("FTP 上传完成") : L10n.format("发送失败：%@", String(describing: error ?? L10n.text("未知错误"))))
+        let result = cancelled ? L10n.text("传输已取消") : (succeeded ? successLabel.rendered : L10n.format("发送失败：%@", String(describing: error ?? L10n.text("未知错误"))))
         logSnapshot(L10n.snapshotCompose("%@ · %@ · 任务 %@", .localized(result), .snapshot(transferSubjectSnapshot(entry)), .literal(String(token.uuidString.prefix(8)))),
             level: cancelled ? .cancelled : (succeeded ? .success : .error))
         beginNext()

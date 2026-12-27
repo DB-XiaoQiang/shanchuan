@@ -66,13 +66,24 @@ struct SettingsView: View {
                             }
                             .foregroundStyle(connectionResultColor)
                         }
-                        Text(L10n.text("验证 FTP 登录和目标目录，不上传文件或检查写入权限。"))
+                        Text(L10n.text("验证当前通道的登录和目标目录（直连或中继），不上传文件或检查写入权限。"))
                             .foregroundStyle(.secondary)
                     }
                     .font(.caption)
                     TextField(L10n.text("控制文件名"), text: $autosave.draft.textRemoteName)
                     Toggle(L10n.text("按原协议路由加密标记文件"), isOn: $autosave.draft.autoDecrypt)
                     TextField(L10n.text("解密目录前缀"), text: $autosave.draft.decryptPrefix)
+                }.disabled(!model.allowsBusinessTransfers)
+                Section(L10n.text("中继传输（回家 / 跨网段）")) {
+                    Picker(L10n.text("发送通道"), selection: $autosave.draft.transportMode) {
+                        ForEach(TransportMode.allCases, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    TextField(L10n.text("中继地址（HTTPS）"), text: $autosave.draft.relayEndpoint, prompt: Text("https://relay.example.com"))
+                    SecureField(L10n.text("中继令牌"), text: $autosave.relayToken)
+                    Text(L10n.text("中继模式全程流式转发，不在阿里云 109 或 56 落盘；FTP 账号密码保存在公司 56 节点，不经公网传输。"))
+                        .font(.caption).foregroundStyle(.secondary)
                 }.disabled(!model.allowsBusinessTransfers)
                 Section(L10n.text("目录排除规则")) {
                     DirectoryExclusionSettingsView(rules: $autosave.draft.directoryExclusionRules,
@@ -127,6 +138,7 @@ struct SettingsView: View {
         .onAppear { session.connect(model: model) }
         .onChange(of: autosave.draft) { _ in migrationError = .verbatim(""); autosave.schedule() }
         .onChange(of: autosave.secret) { _ in migrationError = .verbatim(""); autosave.schedule() }
+        .onChange(of: autosave.relayToken) { _ in migrationError = .verbatim(""); autosave.schedule() }
         .onChange(of: autosave.portText) { _ in migrationError = .verbatim(""); autosave.schedule() }
         .onChange(of: connectionInput) { input in connectionTest.inputChanged(input) }
         .onDisappear { windowAccess.flushBeforeClose() }
@@ -147,12 +159,14 @@ struct SettingsView: View {
 
     private var connectionInput: FTPConnectionTestInput {
         FTPConnectionTestInput(host: autosave.draft.host, portText: autosave.portText,
-            username: autosave.draft.username, password: autosave.secret, directory: autosave.draft.directory)
+            username: autosave.draft.username, password: autosave.secret, directory: autosave.draft.directory,
+            transportMode: autosave.draft.transportMode, relayEndpoint: autosave.draft.relayEndpoint,
+            relayToken: autosave.relayToken)
     }
 
     private var connectionResultColor: Color {
         switch connectionTest.state {
-        case .success: return .green
+        case .success, .successRelay: return .green
         case .failed: return .red
         default: return .secondary
         }
@@ -160,7 +174,7 @@ struct SettingsView: View {
 
     private var connectionResultIcon: String {
         switch connectionTest.state {
-        case .success: return "checkmark.circle.fill"
+        case .success, .successRelay: return "checkmark.circle.fill"
         case .failed: return "exclamationmark.circle.fill"
         default: return "network"
         }

@@ -32,6 +32,7 @@ SHORTCUT_RESOURCES="$SHORTCUT_BIN_DIR/CopyTool_CopyToolCore.bundle"
 swiftc -module-cache-path "$SHORTCUT_TEST_DIR/module-cache" -parse-as-library \
     "${SHORTCUT_IMPORTS[@]}" Tests/GlobalShortcuts/main.swift \
     Sources/CopyToolApp/GlobalCopyPasteShortcuts.swift \
+    Sources/CopyToolApp/OpenIDEAProjectRootResolver.swift \
     Sources/CopyToolApp/ShortcutInputGuard.swift \
     "${SHORTCUT_CORE_LINK[@]}" -o "$SHORTCUT_TEST_DIR/probe"
 "$SHORTCUT_TEST_DIR/probe" "$@"

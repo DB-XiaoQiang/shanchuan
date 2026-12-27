@@ -32,12 +32,15 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     public var autoDecrypt = true
     public var decryptPrefix = "/jiemi/"
     public var directoryExclusionRules = ""
+    public var transportMode: TransportMode = .direct
+    public var relayEndpoint = ""
     public var shortcuts = CopyPasteShortcuts()
     public init() {}
     private enum CodingKeys: String, CodingKey {
         case host, port, username, directory, ttlDays, syncEnabled, historyEnabled
         case showTransferProgress, restoreOnResend, textRemoteName
         case autoDecrypt, decryptPrefix, shortcuts, directoryExclusionRules
+        case transportMode, relayEndpoint
     }
     public init(from decoder: Decoder) throws {
         self.init()
@@ -56,12 +59,26 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         decryptPrefix = try values.decodeIfPresent(String.self, forKey: .decryptPrefix) ?? decryptPrefix
         shortcuts = try values.decodeIfPresent(CopyPasteShortcuts.self, forKey: .shortcuts) ?? shortcuts
         directoryExclusionRules = try values.decodeIfPresent(String.self, forKey: .directoryExclusionRules) ?? directoryExclusionRules
+        transportMode = try values.decodeIfPresent(TransportMode.self, forKey: .transportMode) ?? transportMode
+        relayEndpoint = try values.decodeIfPresent(String.self, forKey: .relayEndpoint) ?? relayEndpoint
     }
     public var validationError: String? {
-        if host.isEmpty { return L10n.text("请填写 FTP 服务器地址") }
-        if host.contains(where: { $0.isWhitespace }) || host.contains("://") || host.contains("/") { return L10n.text("服务器地址只能填写主机名或 IP") }
-        if !(1...65535).contains(port) { return L10n.text("端口须为 1–65535") }
-        if username.isEmpty { return L10n.text("请填写用户名") }
+        if transportMode != .relay {
+            if host.isEmpty { return L10n.text("请填写 FTP 服务器地址") }
+            if host.contains(where: { $0.isWhitespace }) || host.contains("://") || host.contains("/") { return L10n.text("服务器地址只能填写主机名或 IP") }
+            if !(1...65535).contains(port) { return L10n.text("端口须为 1–65535") }
+            if username.isEmpty { return L10n.text("请填写用户名") }
+        } else {
+            if !host.isEmpty && (host.contains(where: { $0.isWhitespace }) || host.contains("://") || host.contains("/")) {
+                return L10n.text("服务器地址只能填写主机名或 IP")
+            }
+            if !(1...65535).contains(port) { return L10n.text("端口须为 1–65535") }
+        }
+        if transportMode != .direct {
+            if let relayIssue = RelayEndpointValidation.validate(relayEndpoint) { return relayIssue }
+        } else if !relayEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let relayIssue = RelayEndpointValidation.validate(relayEndpoint) { return relayIssue }
+        }
         if !directory.hasPrefix("/") || directory.contains("\n") || directory.contains("\r") { return L10n.text("FTP 目录须以 / 开头") }
         if ttlDays < 1 || ttlDays > 3650 { return L10n.text("历史保留天数须为 1–3650") }
         if textRemoteName.isEmpty || textRemoteName.contains("/") || textRemoteName.contains("\n") || textRemoteName.contains("\r") { return L10n.text("文本远端文件名无效") }

@@ -89,6 +89,7 @@ struct UpdateCommands: Commands {
 }
 @MainActor final class AppDelegate: NSObject, NSApplicationDelegate {
     private var transferPresenter: TransferProgressWindowController?
+    private var shortcutFeedbackPresenter: ShortcutFeedbackWindowController?
     private weak var model: AppModel?
     weak var navigation: AppNavigation?
     func connectTransferProgress(_ model: AppModel) {
@@ -98,6 +99,17 @@ struct UpdateCommands: Commands {
         transferPresenter = presenter
         model.previewTransferProgress = { [weak presenter] in presenter?.preview() }
         model.showTransferProgressCard = { [weak presenter] in presenter?.showCurrent() }
+        shortcutFeedbackPresenter = ShortcutFeedbackWindowController(
+            model: model,
+            progressBottomInset: { [weak presenter] in presenter?.visibleCardHeightWithGap ?? 0 },
+            openLogs: { [weak self] in
+                self?.navigation?.select(.logs)
+                self?.navigation?.showMainWindow?()
+                NSApp.activate(ignoringOtherApps: true)
+                NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+                NotificationCenter.default.post(name: FailureNotifications.openLogs, object: nil)
+            }
+        )
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard navigation?.prepareToLeaveCurrentPage() ?? true else {
@@ -111,6 +123,7 @@ struct UpdateCommands: Commands {
     func applicationWillTerminate(_ notification: Notification) {
         model?.flushSettings?()
         transferPresenter?.stop()
+        shortcutFeedbackPresenter?.stop()
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
         if !AppRuntimeProfile.current.isUpdateTest { FailureNotifications.shared.configure() }

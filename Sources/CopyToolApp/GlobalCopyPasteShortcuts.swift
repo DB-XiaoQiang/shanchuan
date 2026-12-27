@@ -104,6 +104,7 @@ import OSLog
     private let onStatus: (String) -> Void
     private let onLocalizedStatus: ((L10n.Snapshot) -> Void)?
     private let onCopyReady: (Int) -> Void
+    private let onDirectFilesReady: (([URL]) -> Void)?
     private let logger = Logger(subsystem: "local.copytool.independent", category: "GlobalShortcuts")
     private var handler: EventHandlerRef?
     private var localMonitor: Any?
@@ -119,10 +120,12 @@ import OSLog
     private var pressedInputGuards: [UInt32: ShortcutInputGuard] = [:]
 
     init(onStatus: @escaping (String) -> Void, onCopyReady: @escaping (Int) -> Void = { _ in },
-         onLocalizedStatus: ((L10n.Snapshot) -> Void)? = nil) {
+         onLocalizedStatus: ((L10n.Snapshot) -> Void)? = nil,
+         onDirectFilesReady: (([URL]) -> Void)? = nil) {
         self.onStatus = onStatus
         self.onLocalizedStatus = onLocalizedStatus
         self.onCopyReady = onCopyReady
+        self.onDirectFilesReady = onDirectFilesReady
     }
 
     var isAccessibilityTrusted: Bool { AXIsProcessTrusted() }
@@ -506,9 +509,16 @@ import OSLog
         }
     }
 
+    static func isOpenIDEA(bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        return bundleID == "ai.l0ng.openidea" || bundleID.hasPrefix("ai.l0ng.openidea.")
+    }
+
     static func prefersKeyboardDispatch(bundleID: String?) -> Bool {
         guard let bundleID else { return false }
-        return bundleID == "com.jetbrains.intellij" || bundleID.hasPrefix("com.jetbrains.intellij.")
+        return bundleID == "com.jetbrains.intellij"
+            || bundleID.hasPrefix("com.jetbrains.intellij.")
+            || isOpenIDEA(bundleID: bundleID)
     }
 
     /// Selects by declared standard Command+C/V metadata, never by localized menu titles.
@@ -712,7 +722,12 @@ import OSLog
     /// Any new physical operation or target change closes the window; posting alone never sends.
     private func confirmCopyReady(baseline: CopyDispatchBaseline?, target: NSRunningApplication,
                                   commandID: UUID, protection: ShortcutInputGuard) async {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        let start = ContinuousClock.now
+        let deadline = start.advanced(by: .seconds(1))
+        let isOpenIDEA = Self.isOpenIDEA(bundleID: target.bundleIdentifier)
+        let openIDEAFallbackAt = start.advanced(by: .milliseconds(350))
+        var openIDEAFallbackChecked = false
+        var openIDEARootWithoutPath = false
         while ContinuousClock.now < deadline {
             // Check physical operations before considering a new clipboard counter, including when both changed.
             let inputChanged = baseline.map { !protection.isUnchanged(since: $0.inputGeneration) } ?? true
@@ -751,7 +766,68 @@ import OSLog
                 report(L10n.snapshot("复制确认超时，未发送"), target: target)
                 return
             case .unchanged:
-                break
+                if isOpenIDEA, !openIDEAFallbackChecked, ContinuousClock.now >= openIDEAFallbackAt {
+                    openIDEAFallbackChecked = true
+                    var summary = OpenIDEAProjectRootAXReader.resolveFocusedProjectRoots(pid: target.processIdentifier)
+                    var enhancedStatus: Int32?
+                    if summary.needsEnhancedWakeup {
+                        enhancedStatus = OpenIDEAProjectRootAXReader.requestEnhancedAccessibility(pid: target.processIdentifier)
+                        do { try await Task.sleep(nanoseconds: 80_000_000) } catch {
+                            reportNotPerformed(L10n.snapshot("复制确认已取消"), action: .copy, target: target)
+                            return
+                        }
+                        let midInputChanged = baseline.map { !protection.isUnchanged(since: $0.inputGeneration) } ?? true
+                        guard !midInputChanged else {
+                            reportNotPerformed(L10n.snapshot("复制期间检测到新的操作"), action: .copy, target: target)
+                            return
+                        }
+                        guard !Task.isCancelled, !recordingShortcut, pendingCommandID == commandID,
+                              !target.isTerminated,
+                              NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier else {
+                            reportNotPerformed(L10n.snapshot("复制确认已取消"), action: .copy, target: target)
+                            return
+                        }
+                        if let baseline, NSPasteboard.general.changeCount != baseline.changeCount {
+                            continue
+                        }
+                        summary = OpenIDEAProjectRootAXReader.resolveFocusedProjectRoots(pid: target.processIdentifier)
+                    }
+                    let levels = summary.rowLevels.map { $0.map(String.init) ?? "nil" }.joined(separator: ",")
+                    let outcome: String
+                    switch summary.resolution {
+                    case .resolved(let urls): outcome = "resolved(\(urls.count))"
+                    case .rootSelectedWithoutReadablePath: outcome = "root-no-path"
+                    case .notProjectRoot: outcome = "not-root"
+                    }
+                    let enhancedLabel = enhancedStatus.map(String.init) ?? "skipped"
+                    logger.notice("OpenIDEA root fallback check: outcome=\(outcome, privacy: .public) src=\(summary.focusSource, privacy: .public) appErr=\(summary.appFocusStatus, privacy: .public) sysErr=\(summary.sysFocusStatus, privacy: .public) winErr=\(summary.winStatus, privacy: .public) webArea=\(summary.webAreaFound, privacy: .public) enhanced=\(enhancedLabel, privacy: .public) focusedRole=\(summary.focusedRole, privacy: .public) appChain=\(summary.appChain, privacy: .public) sysChain=\(summary.sysChain, privacy: .public) waChain=\(summary.webAreaChain, privacy: .public) outlineRole=\(summary.outlineRole, privacy: .public) outlineMatched=\(summary.outlineLabelMatched, privacy: .public) rows=\(summary.selectedRowCount, privacy: .public) levels=[\(levels, privacy: .public)] help=\(summary.helpCount, privacy: .public) text=\(summary.textCount, privacy: .public)")
+                    let postInputChanged = baseline.map { !protection.isUnchanged(since: $0.inputGeneration) } ?? true
+                    guard !postInputChanged else {
+                        reportNotPerformed(L10n.snapshot("复制期间检测到新的操作"), action: .copy, target: target)
+                        return
+                    }
+                    guard !Task.isCancelled, !recordingShortcut, pendingCommandID == commandID,
+                          !target.isTerminated,
+                          NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier else {
+                        reportNotPerformed(L10n.snapshot("复制确认已取消"), action: .copy, target: target)
+                        return
+                    }
+                    if let baseline, NSPasteboard.general.changeCount != baseline.changeCount {
+                        continue
+                    }
+                    switch summary.resolution {
+                    case .resolved(let urls):
+                        if let onDirectFilesReady {
+                            onDirectFilesReady(urls)
+                            report(L10n.snapshot("已识别 OpenIDEA 项目目录，已交给发送流程"), target: target)
+                            return
+                        }
+                    case .rootSelectedWithoutReadablePath:
+                        openIDEARootWithoutPath = true
+                    case .notProjectRoot:
+                        break
+                    }
+                }
             }
             do { try await Task.sleep(nanoseconds: 25_000_000) } catch {
                 reportNotPerformed(L10n.snapshot("复制确认已取消"), action: .copy, target: target)
@@ -759,7 +835,11 @@ import OSLog
             }
         }
         logger.notice("Dispatched copy produced no confirmed update within protected one-second window; no send")
-        report(L10n.snapshot("剪贴板未更新，未发送"), target: target)
+        if openIDEARootWithoutPath {
+            report(L10n.snapshot("OpenIDEA 不支持直接复制项目根目录，请在访达中复制，未发送"), target: target)
+        } else {
+            report(L10n.snapshot("剪贴板未更新，未发送"), target: target)
+        }
     }
 
     private func reportNotPerformed(_ text: L10n.Snapshot, action: Action, target: NSRunningApplication?) {

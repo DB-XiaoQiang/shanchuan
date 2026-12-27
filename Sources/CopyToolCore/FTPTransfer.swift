@@ -264,18 +264,34 @@ public final class FTPTransfer: @unchecked Sendable {
         try handle.synchronize()
     }
 
-    private static func quote(_ value: String) -> String {
+    static func quote(_ value: String) -> String {
         "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\t", with: "\\t").replacingOccurrences(of: "\r", with: "\\r").replacingOccurrences(of: "\n", with: "\\n").replacingOccurrences(of: "\u{000B}", with: "\\v") + "\""
     }
 
     private func run(executable: String, arguments: [String], stdin: Data, progress: @escaping @Sendable (Double) -> Void, secrets: [String]) throws {
+        _ = try runInternal(executable: executable, arguments: arguments, stdin: stdin, captureStdout: false, progress: progress, secrets: secrets)
+    }
+
+    func runCapturingStdout(executable: String, arguments: [String], stdin: Data, progress: @escaping @Sendable (Double) -> Void, secrets: [String]) throws -> Data {
+        try runInternal(executable: executable, arguments: arguments, stdin: stdin, captureStdout: true, progress: progress, secrets: secrets)
+    }
+
+    private final class StdoutBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+        func set(_ value: Data) { lock.lock(); data = value; lock.unlock() }
+        func get() -> Data { lock.lock(); defer { lock.unlock() }; return data }
+    }
+
+    private func runInternal(executable: String, arguments: [String], stdin: Data, captureStdout: Bool, progress: @escaping @Sendable (Double) -> Void, secrets: [String]) throws -> Data {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: executable)
         task.arguments = arguments
         let input = Pipe(), output = Pipe()
+        let stdoutPipe = captureStdout ? Pipe() : nil
         task.standardInput = input
         task.standardError = output
-        task.standardOutput = FileHandle.nullDevice
+        task.standardOutput = stdoutPipe ?? FileHandle.nullDevice
         lock.lock()
         guard !cancelled else { lock.unlock(); throw FTPTransferError.cancelled }
         process = task
@@ -285,6 +301,15 @@ public final class FTPTransfer: @unchecked Sendable {
         // Config is bounded and small; curl consumes it before starting the transfer.
         do { try input.fileHandleForWriting.write(contentsOf: stdin); try input.fileHandleForWriting.close() }
         catch { task.terminate(); task.waitUntilExit(); throw error }
+        let stdoutGroup = DispatchGroup()
+        let stdoutBox = StdoutBox()
+        if let stdoutPipe {
+            stdoutGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                stdoutBox.set(stdoutPipe.fileHandleForReading.readDataToEndOfFile())
+                stdoutGroup.leave()
+            }
+        }
         var diagnostic = Data()
         let expression = try NSRegularExpression(pattern: #"([0-9]+(?:\.[0-9]+)?)%"#)
         var lastProgress = 0.0
@@ -300,6 +325,7 @@ public final class FTPTransfer: @unchecked Sendable {
                 if value > lastProgress { lastProgress = value; progress(value) }
             }
         }
+        stdoutGroup.wait()
         task.waitUntilExit()
         lock.lock(); let wasCancelled = cancelled; lock.unlock()
         if wasCancelled { throw FTPTransferError.cancelled }
@@ -308,5 +334,6 @@ public final class FTPTransfer: @unchecked Sendable {
             for secret in secrets where !secret.isEmpty { detail = detail.replacingOccurrences(of: secret, with: "[redacted]") }
             throw FTPTransferError.failed(task.terminationStatus, detail.trimmingCharacters(in: .whitespacesAndNewlines))
         }
+        return stdoutBox.get()
     }
 }

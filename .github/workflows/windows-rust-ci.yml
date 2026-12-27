@@ -1,0 +1,38 @@
+name: Windows Rust 构建与测试
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'windows-rust/**'
+      - '.github/workflows/windows-rust-ci.yml'
+  pull_request:
+    paths:
+      - 'windows-rust/**'
+      - '.github/workflows/windows-rust-ci.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-rust-ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  windows-rust:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows-rust -> target
+      - name: 运行核心测试与发布打包
+        shell: pwsh
+        run: ./windows-rust/scripts/publish.ps1 -Target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Shanchuan-rust-windows-x64
+          path: |
+            windows-rust/dist/x86_64-pc-windows-msvc/Shanchuan.exe
+            windows-rust/dist/Shanchuan-rust-win-x64.zip
+          if-no-files-found: error

@@ -17,6 +17,7 @@ import CopyToolCore
 
     @Published var draft = AppPreferences()
     @Published var secret = ""
+    @Published var relayToken = ""
     @Published var portText = "21"
     @Published private(set) var status = Status.ready {
         didSet {
@@ -33,9 +34,10 @@ import CopyToolCore
     }
     private var baseline = AppPreferences()
     private var baselineSecret = ""
+    private var baselineRelayToken = ""
     private var baselinePort = "21"
-    private var current: (() -> (AppPreferences, String))?
-    private var save: ((AppPreferences, String) -> String?)?
+    private var current: (() -> (AppPreferences, String, String))?
+    private var save: ((AppPreferences, String, String) -> String?)?
     private var saveFailureOrigin: (() -> L10n.Snapshot?)?
     private var pendingTask: Task<Void, Never>?
     private let delayNanoseconds: UInt64
@@ -45,6 +47,16 @@ import CopyToolCore
     func connect(current: @escaping () -> (AppPreferences, String),
                  save: @escaping (AppPreferences, String) -> String?,
                  failureOrigin: (() -> L10n.Snapshot?)? = nil) {
+        connectWithRelay(
+            current: { let pair = current(); return (pair.0, pair.1, "") },
+            save: { prefs, password, _ in save(prefs, password) },
+            failureOrigin: failureOrigin
+        )
+    }
+
+    func connectWithRelay(current: @escaping () -> (AppPreferences, String, String),
+                          save: @escaping (AppPreferences, String, String) -> String?,
+                          failureOrigin: (() -> L10n.Snapshot?)? = nil) {
         self.current = current
         self.save = save
         self.saveFailureOrigin = failureOrigin
@@ -53,9 +65,9 @@ import CopyToolCore
 
     func reload() {
         pendingTask?.cancel(); pendingTask = nil
-        guard let (preferences, password) = current?() else { return }
-        baseline = preferences; baselineSecret = password; baselinePort = String(preferences.port)
-        draft = preferences; secret = password; portText = baselinePort
+        guard let (preferences, password, token) = current?() else { return }
+        baseline = preferences; baselineSecret = password; baselineRelayToken = token; baselinePort = String(preferences.port)
+        draft = preferences; secret = password; relayToken = token; portText = baselinePort
         status = .ready
     }
 
@@ -89,19 +101,19 @@ import CopyToolCore
         // 快捷键独立自动保存；提交时合并最新值，避免旧草稿覆盖新组合。
         values.shortcuts = latest.0.shortcuts
         values.syncEnabled = latest.0.syncEnabled
-        if values != latest.0 || secret != latest.1 {
-            if let error = save(values, secret) {
+        if values != latest.0 || secret != latest.1 || relayToken != latest.2 {
+            if let error = save(values, secret, relayToken) {
                 let origin = saveFailureOrigin?() ?? .verbatim(error)
                 status = .failed(origin.rendered); failureSource = origin
                 return
             }
         }
-        baseline = draft; baselineSecret = secret; baselinePort = portText
+        baseline = draft; baselineSecret = secret; baselineRelayToken = relayToken; baselinePort = portText
         status = .saved
     }
 
     private var isDirty: Bool {
-        draft != baseline || secret != baselineSecret || portText != baselinePort
+        draft != baseline || secret != baselineSecret || relayToken != baselineRelayToken || portText != baselinePort
     }
 
     private var validationError: String? {

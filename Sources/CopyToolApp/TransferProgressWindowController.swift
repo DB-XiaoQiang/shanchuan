@@ -36,6 +36,12 @@ final class TransferProgressWindowController {
         }
     }
 
+    var isVisible: Bool { panel?.isVisible == true }
+    var visibleCardHeightWithGap: CGFloat {
+        guard let panel, panel.isVisible else { return 0 }
+        return panel.frame.height + 12
+    }
+
     /// 菜单中的手动显示可以重新打开本次已隐藏的卡片。
     func showCurrent() {
         guard !stopped, let model else { return }

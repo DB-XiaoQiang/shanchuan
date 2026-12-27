@@ -10,6 +10,14 @@ public enum FTPConnectionTestError: Error, LocalizedError, Equatable {
     case cancelled
     case alreadyRunning
     case failed(Int32)
+    case relayUnauthorized
+    case relayForbiddenDirectory
+    case relayUpstreamAuthFailed
+    case relayUpstreamDirectoryUnavailable
+    case relayUpstreamUnavailable
+    case relayUnavailable
+    case relayTimedOut
+    case relayHttpFailed(Int)
 
     public var errorDescription: String? {
         switch self {
@@ -21,6 +29,14 @@ public enum FTPConnectionTestError: Error, LocalizedError, Equatable {
         case .cancelled: return L10n.text("FTP 连接测试已取消。")
         case .alreadyRunning: return L10n.text("FTP 连接测试正在进行。")
         case .failed(let code): return L10n.format("FTP 连接测试失败（%@），请检查服务状态和配置。", String(describing: code))
+        case .relayUnauthorized: return L10n.text("中继认证失败（401），请检查中继令牌是否与 56 节点一致。")
+        case .relayForbiddenDirectory: return L10n.text("中继节点拒绝写入该目录（403），请检查 56 节点的允许目录白名单。")
+        case .relayUpstreamAuthFailed: return L10n.text("56 中继节点登录公司 FTP 失败，请检查 56 节点配置的 FTP 账号密码。")
+        case .relayUpstreamDirectoryUnavailable: return L10n.text("56 中继节点无法进入公司 FTP 目标目录，请检查目录是否存在及权限。")
+        case .relayUpstreamUnavailable: return L10n.text("56 中继节点无法连接公司 FTP 服务器，请检查 56 到内网 FTP 的网络。")
+        case .relayUnavailable: return L10n.text("无法连接中继服务器，请检查 109 反代、Tailscale 隧道和网络。")
+        case .relayTimedOut: return L10n.text("连接中继服务器超时，请检查 109 反代、Tailscale 隧道或 56 节点状态。")
+        case .relayHttpFailed(let status): return L10n.format("中继服务器返回异常状态码（HTTP %@）。", String(status))
         }
     }
 }

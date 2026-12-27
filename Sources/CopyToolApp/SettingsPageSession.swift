@@ -12,11 +12,11 @@ import CopyToolCore
     func connect(model: AppModel) {
         guard !connected else { return }
         connected = true
-        autosave.connect(current: { [weak model] in
-            (model?.preferences ?? AppPreferences(), model?.password ?? "")
-        }, save: { [weak model] values, password in
+        autosave.connectWithRelay(current: { [weak model] in
+            (model?.preferences ?? AppPreferences(), model?.password ?? "", model?.relayToken ?? "")
+        }, save: { [weak model] values, password, relayToken in
             guard let model else { return L10n.text("设置尚未就绪") }
-            guard model.saveSettings(preferences: values, password: password) else { return model.settingsError }
+            guard model.saveSettings(preferences: values, password: password, relayToken: relayToken) else { return model.settingsError }
             return nil
         }, failureOrigin: { [weak model] in model?.settingsErrorSnapshot })
         windowAccess.willClose = { [weak self] in self?.flushAndCancelTest() }

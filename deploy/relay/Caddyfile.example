@@ -1,0 +1,14 @@
+# 阿里云 109 Caddy 反代配置示例（原生流式转发，不在 109 落盘）
+# 将 relay.example.com 替换为你的域名，将 100.x.y.56 替换为公司 56 服务器的 Tailscale IP
+
+relay.example.com {
+    reverse_proxy http://100.x.y.56:18443 {
+        # 关闭响应缓冲，端到端流式转发
+        flush_interval -1
+        transport http {
+            dial_timeout 10s
+            read_timeout 10m
+            write_timeout 10m
+        }
+    }
+}

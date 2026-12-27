@@ -11,8 +11,7 @@ struct SendFailureNotice: Equatable {
 struct SendFailureNoticePolicy {
     private var lastNotice: Date?
 
-    mutating func notice(for message: String, level: TransferLogEntry.Level, now: Date = Date()) -> SendFailureNotice? {
-        // Retain compatibility with Chinese messages produced before language selection existed.
+    static func isShortcutOrCaptureFailure(_ message: String) -> Bool {
         func hasPrefix(_ source: String) -> Bool {
             message.hasPrefix(source) || AppLanguage.allCases.contains {
                 message.hasPrefix(L10n.text(source, language: $0))
@@ -25,12 +24,23 @@ struct SendFailureNoticePolicy {
         }
         let shortcutFailed = hasPrefix("快捷键：") && contains("未发送")
         let captureFailed = hasPrefix("自定义复制未发送：")
+        return shortcutFailed || captureFailed
+    }
+
+    mutating func notice(for message: String, level: TransferLogEntry.Level, now: Date = Date()) -> SendFailureNotice? {
+        // Retain compatibility with Chinese messages produced before language selection existed.
+        func hasPrefix(_ source: String) -> Bool {
+            message.hasPrefix(source) || AppLanguage.allCases.contains {
+                message.hasPrefix(L10n.text(source, language: $0))
+            }
+        }
+        let shortcutOrCaptureFailed = Self.isShortcutOrCaptureFailure(message)
         let sendFailed = level == .error && ["发送失败：", "未发送", "未发送验证样例：", "图片保存失败：", "准备验证样例失败：", "快捷键初始化失败："].contains { hasPrefix($0) }
-        guard shortcutFailed || captureFailed || sendFailed else { return nil }
+        guard shortcutOrCaptureFailed || sendFailed else { return nil }
         // One reminder per burst of retries; a later attempt can notify again.
         if let lastNotice, now.timeIntervalSince(lastNotice) < 8 { return nil }
         lastNotice = now
-        return SendFailureNotice(title: L10n.text("闪传未能发送"), body: shortcutFailed || captureFailed
+        return SendFailureNotice(title: L10n.text("闪传未能发送"), body: shortcutOrCaptureFailed
             ? L10n.text("复制未完成，内容未发送。请松开快捷键后重试，或打开闪传查看传输日志。")
             : L10n.text("文件准备或上传未完成。请打开闪传查看传输日志后重试。"))
     }

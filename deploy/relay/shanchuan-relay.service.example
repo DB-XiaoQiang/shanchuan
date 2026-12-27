@@ -1,0 +1,18 @@
+[Unit]
+Description=Shanchuan Zero-Disk Streaming HTTP-to-FTP Relay
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/shanchuan-relay/relay.env
+ExecStart=/usr/local/bin/shanchuan-relay
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
