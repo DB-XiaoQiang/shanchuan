@@ -82,4 +82,17 @@ final class FTPConnectionTestTests: XCTestCase {
             XCTAssertEqual(error as? FTPConnectionTestError, .cancelled)
         }
     }
+
+    func testCleanDiagnosticStripsCurlProgressBarNoise() {
+        let noisy = "#=#=#\r##O#-#   \r-=O=-   #   #   curl: (28) Connection time-out\n"
+        XCTAssertEqual(
+            FTPTransfer.cleanDiagnostic(noisy),
+            "curl: (28) Connection time-out"
+        )
+        let multiline = "#=#=#\r##O#-#\r-=O=-   #  #\r\ncurl: (28) Connection time-out\n"
+        XCTAssertEqual(
+            FTPTransfer.cleanDiagnostic(multiline),
+            "curl: (28) Connection time-out"
+        )
+    }
 }

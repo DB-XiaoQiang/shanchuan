@@ -312,6 +312,7 @@
   "log.overwrite_cleanup_deferred": "旧文件备份暂未删除（将在下次检查自动清理）：{0} · {1}",
   "log.receive_cancel_requested": "已请求取消当前接收，远端文件将保留",
   "log.receive_cancelled": "已取消接收，远端文件已保留",
+  "log.receive_recovered": "接收检查已恢复连接",
   "log.clipboard_copied": "已写入系统剪贴板",
   "log.hotkey_triggered": "快捷键已触发，正在捕获新剪贴板内容…",
   "log.hotkey_no_change": "未检测到新的剪贴板内容，已忽略（不会重复发送旧剪贴板）",

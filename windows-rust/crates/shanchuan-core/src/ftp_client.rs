@@ -3,9 +3,17 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::i18n::{tr, tr_fmt, Language};
+
+const CONNECT_ATTEMPT_CAP: Duration = Duration::from_secs(5);
+const PASV_CONNECT_CAP: Duration = Duration::from_secs(5);
+const PASV_MAX_ATTEMPTS: usize = 3;
+const RETRY_PAUSE_CONNECT: Duration = Duration::from_millis(250);
+const RETRY_PAUSE_PASV: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone)]
 pub struct FtpConfig {
@@ -24,12 +32,71 @@ pub struct FtpReply {
     pub message: String,
 }
 
-/// Minimal, zero-bloat RFC 959 passive FTP client with streaming progress and instant cancellation.
+/// Minimal, zero-bloat RFC 959 passive FTP client with streaming progress, transient
+/// connection/PASV retries, and instant cancellation.
 pub struct FtpClient {
     reader: BufReader<TcpStream>,
     peer_ip: IpAddr,
     io_timeout: Duration,
     deadline: Option<Instant>,
+}
+
+struct PooledSession {
+    key: String,
+    client: FtpClient,
+    last_used: Instant,
+}
+
+/// Thread-safe single-slot keep-alive FTP control session pool for periodic polling.
+/// Reusing the authenticated control socket avoids repeated TCP port-21 handshakes against
+/// heavily loaded shared corporate FTP servers.
+#[derive(Default)]
+pub struct FtpSessionPool {
+    inner: Mutex<Option<PooledSession>>,
+}
+
+impl FtpSessionPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn take(&self, key: &str, max_idle: Duration) -> Option<FtpClient> {
+        let mut guard = self.inner.lock().ok()?;
+        let session = guard.take()?;
+        if session.key == key && session.last_used.elapsed() <= max_idle {
+            Some(session.client)
+        } else {
+            let mut stale = session.client;
+            stale.quit();
+            None
+        }
+    }
+
+    pub fn put(&self, key: String, client: FtpClient) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(mut previous) = guard.replace(PooledSession {
+                key,
+                client,
+                last_used: Instant::now(),
+            }) {
+                previous.client.quit();
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(mut session) = guard.take() {
+                session.client.quit();
+            }
+        }
+    }
+}
+
+impl Drop for FtpSessionPool {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 impl FtpClient {
@@ -56,6 +123,18 @@ impl FtpClient {
     }
 
     pub fn connect(config: &FtpConfig, lang: Language) -> Result<Self, String> {
+        let never_cancel = AtomicBool::new(false);
+        Self::connect_with_cancel(config, &never_cancel, lang)
+    }
+
+    pub fn connect_with_cancel(
+        config: &FtpConfig,
+        cancel: &AtomicBool,
+        lang: Language,
+    ) -> Result<Self, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(tr(lang, "err.cancelled"));
+        }
         let addr_str = format!("{}:{}", config.host.trim(), config.port);
         let addrs: Vec<SocketAddr> = addr_str
             .to_socket_addrs()
@@ -65,85 +144,175 @@ impl FtpClient {
             return Err(tr_fmt(lang, "err.ftp_failed", &["no address resolved"]));
         }
 
-        let mut last_err = None;
-        let mut connected = None;
-        for addr in addrs {
-            let timeout = effective_timeout(config.connect_timeout, config.deadline, lang)?;
-            match TcpStream::connect_timeout(&addr, timeout) {
-                Ok(stream) => {
-                    connected = Some((stream, addr.ip()));
+        // Split the connect budget across fast attempts so a single dropped TCP SYN on a busy
+        // shared FTP server recovers in ~4-5s instead of blocking the entire 15s and failing.
+        let max_attempts: usize = if config.connect_timeout >= Duration::from_secs(6) {
+            3
+        } else {
+            2
+        };
+        let connect_budget_end = Instant::now() + config.connect_timeout;
+        let effective_limit = match config.deadline {
+            Some(d) => d.min(connect_budget_end),
+            None => connect_budget_end,
+        };
+
+        let mut last_err: Option<String> = None;
+        for attempt in 0..max_attempts {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(tr(lang, "err.cancelled"));
+            }
+            let now = Instant::now();
+            if now >= effective_limit {
+                break;
+            }
+            let remaining = effective_limit - now;
+            let remaining_attempts = (max_attempts - attempt) as u32;
+            let attempt_timeout = if remaining_attempts <= 1 {
+                remaining.min(CONNECT_ATTEMPT_CAP)
+            } else {
+                (remaining / remaining_attempts)
+                    .max(Duration::from_secs(2))
+                    .min(CONNECT_ATTEMPT_CAP)
+                    .min(remaining)
+            };
+
+            let mut connected = None;
+            let mut dial_err: Option<io::Error> = None;
+            for &addr in &addrs {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(tr(lang, "err.cancelled"));
+                }
+                match TcpStream::connect_timeout(&addr, attempt_timeout) {
+                    Ok(stream) => {
+                        connected = Some((stream, addr.ip()));
+                        break;
+                    }
+                    Err(e) => dial_err = Some(e),
+                }
+            }
+
+            let Some((stream, peer_ip)) = connected else {
+                let is_transient = dial_err.as_ref().is_some_and(is_transient_io_error);
+                last_err = Some(match (dial_err, config.deadline) {
+                    (Some(e), Some(_))
+                        if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+                            && Instant::now() >= effective_limit =>
+                    {
+                        tr(lang, "err.connection_timeout")
+                    }
+                    (Some(e), _) => tr_fmt(lang, "err.ftp_failed", &[&e.to_string()]),
+                    (None, _) => tr_fmt(lang, "err.ftp_failed", &["connect failed"]),
+                });
+                if !is_transient || attempt + 1 >= max_attempts {
                     break;
                 }
-                Err(e) => last_err = Some(e),
+                sleep_cancellable(RETRY_PAUSE_CONNECT, cancel);
+                continue;
+            };
+
+            let handshake_timeout =
+                effective_timeout(config.io_timeout.min(Duration::from_secs(15)), config.deadline, lang)?;
+            stream
+                .set_read_timeout(Some(handshake_timeout))
+                .map_err(|e| e.to_string())?;
+            stream
+                .set_write_timeout(Some(handshake_timeout))
+                .map_err(|e| e.to_string())?;
+
+            let mut client = Self {
+                reader: BufReader::new(stream),
+                peer_ip,
+                io_timeout: config.io_timeout,
+                deadline: config.deadline,
+            };
+
+            match client.handshake_and_login(config, lang) {
+                Ok(()) => return Ok(client),
+                Err((err, retryable)) => {
+                    last_err = Some(err);
+                    if !retryable || attempt + 1 >= max_attempts {
+                        break;
+                    }
+                    sleep_cancellable(RETRY_PAUSE_CONNECT, cancel);
+                }
             }
         }
 
-        let (stream, peer_ip) = match connected {
-            Some(v) => v,
-            None => {
-                let msg = last_err
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "connect failed".to_string());
-                return Err(tr_fmt(lang, "err.ftp_failed", &[&msg]));
-            }
-        };
+        if config.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(tr(lang, "err.connection_timeout"));
+        }
+        Err(last_err.unwrap_or_else(|| tr_fmt(lang, "err.ftp_failed", &["connect failed"])))
+    }
 
-        let timeout = effective_timeout(config.io_timeout, config.deadline, lang)?;
-        stream
-            .set_read_timeout(Some(timeout))
-            .map_err(|e| e.to_string())?;
-        stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|e| e.to_string())?;
-
-        let mut client = Self {
-            reader: BufReader::new(stream),
-            peer_ip,
-            io_timeout: config.io_timeout,
-            deadline: config.deadline,
-        };
-
+    fn handshake_and_login(
+        &mut self,
+        config: &FtpConfig,
+        lang: Language,
+    ) -> Result<(), (String, bool)> {
         // Read 220 banner
-        let banner = client.read_reply(lang)?;
+        let banner = self
+            .read_reply_classified(lang)
+            .map_err(|(msg, transient)| (msg, transient))?;
         if banner.code != 220 {
-            return Err(tr_fmt(
-                lang,
-                "err.ftp_failed",
-                &[&format!("{} {}", banner.code, banner.message)],
+            let retryable = banner.code == 421;
+            return Err((
+                tr_fmt(
+                    lang,
+                    "err.ftp_failed",
+                    &[&format!("{} {}", banner.code, banner.message)],
+                ),
+                retryable,
             ));
         }
 
         // Authenticate
-        let user_reply = client.command(&format!("USER {}", config.username), lang)?;
+        let user_reply = self
+            .command_classified(&format!("USER {}", config.username), lang)
+            .map_err(|(msg, transient)| (msg, transient))?;
         if user_reply.code == 331 {
-            let pass_reply = client.command(&format!("PASS {}", config.password), lang)?;
+            let pass_reply = self
+                .command_classified(&format!("PASS {}", config.password), lang)
+                .map_err(|(msg, transient)| (msg, transient))?;
             if pass_reply.code != 230 {
-                return Err(tr_fmt(
-                    lang,
-                    "err.ftp_failed",
-                    &[&format!("{} {}", pass_reply.code, pass_reply.message)],
+                let retryable = pass_reply.code == 421;
+                return Err((
+                    tr_fmt(
+                        lang,
+                        "err.ftp_failed",
+                        &[&format!("{} {}", pass_reply.code, pass_reply.message)],
+                    ),
+                    retryable,
                 ));
             }
         } else if user_reply.code != 230 {
-            return Err(tr_fmt(
-                lang,
-                "err.ftp_failed",
-                &[&format!("{} {}", user_reply.code, user_reply.message)],
+            let retryable = user_reply.code == 421;
+            return Err((
+                tr_fmt(
+                    lang,
+                    "err.ftp_failed",
+                    &[&format!("{} {}", user_reply.code, user_reply.message)],
+                ),
+                retryable,
             ));
         }
 
         // Best-effort UTF-8 and binary mode
-        let _ = client.command("OPTS UTF8 ON", lang);
-        let type_reply = client.command("TYPE I", lang)?;
+        let _ = self.command("OPTS UTF8 ON", lang);
+        let type_reply = self
+            .command_classified("TYPE I", lang)
+            .map_err(|(msg, transient)| (msg, transient))?;
         if type_reply.code != 200 {
-            return Err(tr_fmt(
-                lang,
-                "err.ftp_failed",
-                &[&format!("{} {}", type_reply.code, type_reply.message)],
+            return Err((
+                tr_fmt(
+                    lang,
+                    "err.ftp_failed",
+                    &[&format!("{} {}", type_reply.code, type_reply.message)],
+                ),
+                type_reply.code == 421,
             ));
         }
-
-        Ok(client)
+        Ok(())
     }
 
     pub fn cwd(&mut self, dir: &str, lang: Language) -> Result<(), String> {
@@ -179,7 +348,20 @@ impl FtpClient {
     }
 
     pub fn nlst(&mut self, dir: &str, lang: Language) -> Result<Vec<String>, String> {
-        let mut data = self.open_pasv(lang)?;
+        let never_cancel = AtomicBool::new(false);
+        self.nlst_with_cancel(dir, &never_cancel, lang)
+    }
+
+    pub fn nlst_with_cancel(
+        &mut self,
+        dir: &str,
+        cancel: &AtomicBool,
+        lang: Language,
+    ) -> Result<Vec<String>, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(tr(lang, "err.cancelled"));
+        }
+        let mut data = self.open_pasv_with_cancel(cancel, lang)?;
         let reply = self.command(&format!("NLST {dir}"), lang)?;
         if reply.code == 550 {
             drop(data);
@@ -270,7 +452,7 @@ impl FtpClient {
         self.cwd(remote_dir, lang)?;
 
         let total = expected_size.unwrap_or(0);
-        let mut data = self.open_pasv(lang)?;
+        let mut data = self.open_pasv_with_cancel(cancel, lang)?;
         let reply = self.command(&format!("STOR {remote_name}"), lang)?;
         if reply.code != 125 && reply.code != 150 {
             drop(data);
@@ -398,7 +580,7 @@ impl FtpClient {
         if cancel.load(Ordering::Relaxed) {
             return Err(tr(lang, "err.cancelled"));
         }
-        let mut data = self.open_pasv(lang)?;
+        let mut data = self.open_pasv_with_cancel(cancel, lang)?;
         let reply = self.command(&format!("RETR {remote_path}"), lang)?;
         if reply.code != 125 && reply.code != 150 {
             drop(data);
@@ -476,48 +658,82 @@ impl FtpClient {
         let _ = self.write_line("QUIT");
     }
 
-    fn open_pasv(&mut self, lang: Language) -> Result<TcpStream, String> {
-        let reply = self.command("PASV", lang)?;
-        if reply.code != 227 {
-            return Err(tr_fmt(
-                lang,
-                "err.ftp_failed",
-                &[&format!("PASV -> {} {}", reply.code, reply.message)],
-            ));
+    fn open_pasv_with_cancel(
+        &mut self,
+        cancel: &AtomicBool,
+        lang: Language,
+    ) -> Result<TcpStream, String> {
+        let mut last_err: Option<String> = None;
+        for attempt in 0..PASV_MAX_ATTEMPTS {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(tr(lang, "err.cancelled"));
+            }
+            let reply = self.command("PASV", lang)?;
+            if reply.code != 227 {
+                return Err(tr_fmt(
+                    lang,
+                    "err.ftp_failed",
+                    &[&format!("PASV -> {} {}", reply.code, reply.message)],
+                ));
+            }
+            let (_advertised_ip, port) = parse_pasv_response(&reply.message, self.peer_ip)
+                .ok_or_else(|| {
+                    tr_fmt(
+                        lang,
+                        "err.ftp_failed",
+                        &[&format!("invalid PASV: {}", reply.message)],
+                    )
+                })?;
+            // Always connect to the control peer IP (matching `curl --ftp-skip-pasv-ip` and
+            // FluentFTP AutoPassive) so corporate NAT/gateways never redirect to an unroutable IP.
+            let addr = SocketAddr::new(self.peer_ip, port);
+            let connect_timeout =
+                effective_timeout(self.io_timeout.min(PASV_CONNECT_CAP), self.deadline, lang)?;
+            match TcpStream::connect_timeout(&addr, connect_timeout) {
+                Ok(stream) => {
+                    let io_timeout = effective_timeout(self.io_timeout, self.deadline, lang)?;
+                    stream
+                        .set_read_timeout(Some(io_timeout))
+                        .map_err(|e| e.to_string())?;
+                    stream
+                        .set_write_timeout(Some(io_timeout))
+                        .map_err(|e| e.to_string())?;
+                    return Ok(stream);
+                }
+                Err(err) => {
+                    last_err = Some(tr_fmt(lang, "err.ftp_failed", &[&err.to_string()]));
+                    if !is_transient_io_error(&err) || attempt + 1 >= PASV_MAX_ATTEMPTS {
+                        break;
+                    }
+                    sleep_cancellable(RETRY_PAUSE_PASV, cancel);
+                }
+            }
         }
-        let (ip, port) = parse_pasv_response(&reply.message, self.peer_ip).ok_or_else(|| {
-            tr_fmt(
-                lang,
-                "err.ftp_failed",
-                &[&format!("invalid PASV: {}", reply.message)],
-            )
-        })?;
-        let addr = SocketAddr::new(ip, port);
-        let timeout = effective_timeout(self.io_timeout, self.deadline, lang)?;
-        let stream = TcpStream::connect_timeout(&addr, timeout)
-            .map_err(|e| tr_fmt(lang, "err.ftp_failed", &[&e.to_string()]))?;
-        stream
-            .set_read_timeout(Some(timeout))
-            .map_err(|e| e.to_string())?;
-        stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|e| e.to_string())?;
-        Ok(stream)
+        Err(last_err.unwrap_or_else(|| tr_fmt(lang, "err.ftp_failed", &["PASV connect failed"])))
     }
 
     fn command(&mut self, cmd: &str, lang: Language) -> Result<FtpReply, String> {
-        let timeout = effective_timeout(self.io_timeout, self.deadline, lang)?;
+        self.command_classified(cmd, lang).map_err(|(msg, _)| msg)
+    }
+
+    fn command_classified(
+        &mut self,
+        cmd: &str,
+        lang: Language,
+    ) -> Result<FtpReply, (String, bool)> {
+        let timeout = effective_timeout(self.io_timeout, self.deadline, lang)
+            .map_err(|e| (e, false))?;
         self.reader
             .get_ref()
             .set_read_timeout(Some(timeout))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| (e.to_string(), false))?;
         self.reader
             .get_ref()
             .set_write_timeout(Some(timeout))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| (e.to_string(), false))?;
         self.write_line(cmd)
-            .map_err(|e| tr_fmt(lang, "err.ftp_failed", &[&e.to_string()]))?;
-        self.read_reply(lang)
+            .map_err(|e| (tr_fmt(lang, "err.ftp_failed", &[&e.to_string()]), is_transient_io_error(&e)))?;
+        self.read_reply_classified(lang)
     }
 
     fn write_line(&mut self, line: &str) -> io::Result<()> {
@@ -528,27 +744,37 @@ impl FtpClient {
     }
 
     fn read_reply(&mut self, lang: Language) -> Result<FtpReply, String> {
+        self.read_reply_classified(lang).map_err(|(msg, _)| msg)
+    }
+
+    fn read_reply_classified(&mut self, lang: Language) -> Result<FtpReply, (String, bool)> {
         let mut first_line = String::new();
         let n = self
             .reader
             .read_line(&mut first_line)
-            .map_err(|e| map_io_timeout(e, self.deadline, lang))?;
+            .map_err(|e| (map_io_timeout(&e, self.deadline, lang), is_transient_io_error(&e)))?;
         if n == 0 {
-            return Err(tr_fmt(lang, "err.ftp_failed", &["connection closed"]));
+            return Err((tr_fmt(lang, "err.ftp_failed", &["connection closed"]), true));
         }
         let trimmed = first_line.trim_end_matches(['\r', '\n']);
         if trimmed.len() < 3 {
-            return Err(tr_fmt(
-                lang,
-                "err.ftp_failed",
-                &[&format!("malformed reply: {trimmed}")],
+            return Err((
+                tr_fmt(
+                    lang,
+                    "err.ftp_failed",
+                    &[&format!("malformed reply: {trimmed}")],
+                ),
+                false,
             ));
         }
         let code: u16 = trimmed[..3].parse().map_err(|_| {
-            tr_fmt(
-                lang,
-                "err.ftp_failed",
-                &[&format!("malformed code: {trimmed}")],
+            (
+                tr_fmt(
+                    lang,
+                    "err.ftp_failed",
+                    &[&format!("malformed code: {trimmed}")],
+                ),
+                false,
             )
         })?;
         let mut message = trimmed.get(4..).unwrap_or("").to_string();
@@ -558,10 +784,12 @@ impl FtpClient {
             let end_prefix = format!("{code:03} ");
             loop {
                 let mut line = String::new();
-                let read = self
-                    .reader
-                    .read_line(&mut line)
-                    .map_err(|e| map_io_timeout(e, self.deadline, lang))?;
+                let read = self.reader.read_line(&mut line).map_err(|e| {
+                    (
+                        map_io_timeout(&e, self.deadline, lang),
+                        is_transient_io_error(&e),
+                    )
+                })?;
                 if read == 0 {
                     break;
                 }
@@ -576,6 +804,27 @@ impl FtpClient {
             }
         }
         Ok(FtpReply { code, message })
+    }
+}
+
+fn is_transient_io_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::Interrupted
+    ) || matches!(err.raw_os_error(), Some(10053 | 10054 | 10060 | 10061))
+}
+
+fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline && !cancel.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
@@ -596,7 +845,7 @@ fn effective_timeout(
     }
 }
 
-fn map_io_timeout(err: io::Error, deadline: Option<Instant>, lang: Language) -> String {
+fn map_io_timeout(err: &io::Error, deadline: Option<Instant>, lang: Language) -> String {
     if deadline.is_some()
         && matches!(
             err.kind(),

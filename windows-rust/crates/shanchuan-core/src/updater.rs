@@ -644,11 +644,11 @@ where
         port: settings.port,
         username: settings.username.clone(),
         password: password.to_string(),
-        connect_timeout: Duration::from_secs(10),
+        connect_timeout: Duration::from_secs(15),
         io_timeout: Duration::from_secs(60),
         deadline: None,
     };
-    let mut client = FtpClient::connect(&config, lang)?;
+    let mut client = FtpClient::connect_with_cancel(&config, cancel, lang)?;
     let root = ftp_update_root(settings);
 
     let version_entries = list_child_names(&mut client, &root, lang)?;

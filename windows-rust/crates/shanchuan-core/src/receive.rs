@@ -8,7 +8,7 @@ use chrono::{Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::ftp_client::{FtpClient, FtpConfig};
+use crate::ftp_client::{FtpClient, FtpConfig, FtpSessionPool};
 use crate::i18n::{tr, tr_fmt, Language};
 use crate::models::{
     validate_protocol_name, validate_remote_directory, AppSettings, HistoryEntry, HistoryKind,
@@ -143,6 +143,21 @@ impl FtpReceiveService {
         password: &str,
         cancel: &AtomicBool,
         lang: Language,
+        on_event: F,
+    ) -> Result<ReceiveBatchResult, String>
+    where
+        F: FnMut(ReceiveProgressEvent),
+    {
+        self.receive_pending_with_pool(settings, password, None, cancel, lang, on_event)
+    }
+
+    pub fn receive_pending_with_pool<F>(
+        &self,
+        settings: &AppSettings,
+        password: &str,
+        pool: Option<&FtpSessionPool>,
+        cancel: &AtomicBool,
+        lang: Language,
         mut on_event: F,
     ) -> Result<ReceiveBatchResult, String>
     where
@@ -159,6 +174,13 @@ impl FtpReceiveService {
 
         let system_dir = format!("{}/system_temp", settings.directory.trim_end_matches('/'));
         let endpoint_key = endpoint_key(settings);
+        let session_key = format!(
+            "{}:{}:{}:{}",
+            settings.host.trim(),
+            settings.port,
+            settings.username,
+            password
+        );
         let mut state = self.state_store.load(&endpoint_key)?;
         let mut result = ReceiveBatchResult::default();
 
@@ -171,7 +193,25 @@ impl FtpReceiveService {
             io_timeout: Duration::from_secs(60),
             deadline: None,
         };
-        let mut client = FtpClient::connect(&config, lang)?;
+
+        let cached_client = pool.and_then(|p| p.take(&session_key, Duration::from_secs(90)));
+        let reused_session = cached_client.is_some();
+        let mut client = match cached_client {
+            Some(c) => c,
+            None => FtpClient::connect_with_cancel(&config, cancel, lang)?,
+        };
+
+        // List pending control files; if a reused idle session was closed by the server,
+        // transparently reconnect once and retry cleanly.
+        let listing = match client.nlst_with_cancel(&system_dir, cancel, lang) {
+            Ok(list) => list,
+            Err(_) if reused_session && !cancel.load(Ordering::Relaxed) => {
+                drop(client);
+                client = FtpClient::connect_with_cancel(&config, cancel, lang)?;
+                client.nlst_with_cancel(&system_dir, cancel, lang)?
+            }
+            Err(err) => return Err(err),
+        };
 
         // Retry cleaning up any remote items whose deletion previously failed.
         let pending_keys: Vec<String> = state.pending_cleanup.keys().cloned().collect();
@@ -185,7 +225,6 @@ impl FtpReceiveService {
             }
         }
 
-        let listing = client.nlst(&system_dir, lang)?;
         let mut controls: Vec<String> = listing
             .into_iter()
             .map(|p| remote_basename(&p).to_string())
@@ -200,6 +239,7 @@ impl FtpReceiveService {
             .filter(|c| !state.processed_controls.iter().any(|p| p == c))
             .collect();
 
+        let mut session_healthy = true;
         for (idx, control_name) in pending_controls.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 client.quit();
@@ -265,6 +305,7 @@ impl FtpReceiveService {
                     result.received.push(item.entry);
                 }
                 Err(reason) => {
+                    session_healthy = false;
                     if cancel.load(Ordering::Relaxed) {
                         client.quit();
                         return Err(tr(lang, "err.cancelled"));
@@ -283,7 +324,15 @@ impl FtpReceiveService {
             }
         }
 
-        client.quit();
+        if session_healthy {
+            if let Some(pool) = pool {
+                pool.put(session_key, client);
+            } else {
+                client.quit();
+            }
+        } else {
+            client.quit();
+        }
         Ok(result)
     }
 }

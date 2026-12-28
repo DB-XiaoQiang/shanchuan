@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use shanchuan_core::ftp_client::FtpSessionPool;
 use shanchuan_core::i18n::Language;
 use shanchuan_core::models::{
     AppSettings, HistoryEntry, HistoryKind, NetworkMode, ReceiveConflictPolicy,
@@ -22,6 +23,9 @@ struct MockFtpState {
     files: HashMap<String, Vec<u8>>,
     deleted: Vec<String>,
     support_size: bool,
+    accept_count: usize,
+    fail_next_pasv_count: usize,
+    drop_after_nlst: bool,
 }
 
 struct MockFtpServer {
@@ -56,6 +60,7 @@ impl MockFtpServer {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        state_bg.lock().unwrap().accept_count += 1;
                         let st = Arc::clone(&state_bg);
                         thread::spawn(move || handle_client(stream, st));
                     }
@@ -152,13 +157,35 @@ fn handle_client(stream: TcpStream, state: Arc<Mutex<MockFtpState>>) {
                 let _ = writer.write_all(b"257 Directory created\r\n");
             }
             "PASV" => {
-                let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
-                let addr: SocketAddr = data_listener.local_addr().unwrap();
-                let p1 = addr.port() / 256;
-                let p2 = addr.port() % 256;
-                pasv_listener = Some(data_listener);
-                let resp = format!("227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\r\n");
-                let _ = writer.write_all(resp.as_bytes());
+                let fail_this_pasv = {
+                    let mut guard = state.lock().unwrap();
+                    if guard.fail_next_pasv_count > 0 {
+                        guard.fail_next_pasv_count -= 1;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if fail_this_pasv {
+                    // Bind and immediately drop a loopback listener to simulate an unreachable/collided passive port.
+                    let dead_port = {
+                        let tmp = TcpListener::bind("127.0.0.1:0").unwrap();
+                        tmp.local_addr().unwrap().port()
+                    };
+                    let p1 = dead_port / 256;
+                    let p2 = dead_port % 256;
+                    pasv_listener = None;
+                    let resp = format!("227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\r\n");
+                    let _ = writer.write_all(resp.as_bytes());
+                } else {
+                    let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let addr: SocketAddr = data_listener.local_addr().unwrap();
+                    let p1 = addr.port() / 256;
+                    let p2 = addr.port() % 256;
+                    pasv_listener = Some(data_listener);
+                    let resp = format!("227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\r\n");
+                    let _ = writer.write_all(resp.as_bytes());
+                }
             }
             "NLST" => {
                 let target_dir = if arg.is_empty() {
@@ -195,6 +222,9 @@ fn handle_client(stream: TcpStream, state: Arc<Mutex<MockFtpState>>) {
                         }
                     }
                     let _ = writer.write_all(b"226 Transfer complete\r\n");
+                    if state.lock().unwrap().drop_after_nlst {
+                        break;
+                    }
                 } else {
                     let _ = writer.write_all(b"425 Use PASV first\r\n");
                 }
@@ -825,4 +855,70 @@ fn overwrite_occupied_aborts_preserves_remote_files_and_succeeds_after_unlock() 
         );
         assert!(server.state.lock().unwrap().files.is_empty());
     }
+}
+
+#[test]
+fn pasv_retry_recovers_from_dead_port_and_pool_reuses_and_reconnects_session() {
+    let server = MockFtpServer::start(&["/share"]);
+    let work = tempdir().unwrap();
+    let receive_dir = work.path().join("received");
+    let state_dir = work.path().join("state");
+    fs::create_dir_all(&receive_dir).unwrap();
+
+    let ext = base_settings(server.port, NetworkMode::External, &receive_dir);
+    let int = base_settings(server.port, NetworkMode::Internal, &receive_dir);
+    let cancel = AtomicBool::new(false);
+
+    // Upload a file while first PASV port is simulated dead/unreachable -> upload must still succeed!
+    server.state.lock().unwrap().fail_next_pasv_count = 1;
+    let src = work.path().join("hello.txt");
+    fs::write(&src, "hello resilient ftp").unwrap();
+    let entry = HistoryEntry::new_files(vec![src.to_string_lossy().to_string()]);
+    let prep = prepare_transfer(
+        &entry,
+        &ext,
+        1_700_000_070_000,
+        &cancel,
+        Language::ZhHans,
+        |_| {},
+    )
+    .unwrap();
+    FtpTransferService::upload_prepared(&prep, &ext, "secret", &cancel, Language::ZhHans, |_, _| {})
+        .unwrap();
+
+    // Reset accept_count and inject dead PASV port during receive; verify session pool reuses 1 TCP connection across 2 polls.
+    {
+        let mut guard = server.state.lock().unwrap();
+        guard.accept_count = 0;
+        guard.fail_next_pasv_count = 1;
+    }
+    let pool = FtpSessionPool::new();
+    let receiver = FtpReceiveService::new(ReceiveStateStore::new(&state_dir));
+
+    let poll1 = receiver
+        .receive_pending_with_pool(&int, "secret", Some(&pool), &cancel, Language::ZhHans, |_| {})
+        .unwrap();
+    assert_eq!(poll1.received.len(), 1);
+    assert!(poll1.failures.is_empty());
+    assert_eq!(server.state.lock().unwrap().accept_count, 1);
+
+    // Second poll must reuse the pooled control session without opening a 2nd TCP connection!
+    let poll2 = receiver
+        .receive_pending_with_pool(&int, "secret", Some(&pool), &cancel, Language::ZhHans, |_| {})
+        .unwrap();
+    assert!(poll2.received.is_empty());
+    assert_eq!(server.state.lock().unwrap().accept_count, 1);
+
+    // Simulate server closing the idle control socket after NLST -> 3rd poll runs cleanly,
+    // and 4th poll transparently detects the dead cached socket and reconnects once!
+    server.state.lock().unwrap().drop_after_nlst = true;
+    let _ = receiver
+        .receive_pending_with_pool(&int, "secret", Some(&pool), &cancel, Language::ZhHans, |_| {})
+        .unwrap();
+    server.state.lock().unwrap().drop_after_nlst = false;
+    let poll4 = receiver
+        .receive_pending_with_pool(&int, "secret", Some(&pool), &cancel, Language::ZhHans, |_| {})
+        .unwrap();
+    assert!(poll4.received.is_empty());
+    assert_eq!(server.state.lock().unwrap().accept_count, 2);
 }

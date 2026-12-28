@@ -302,7 +302,7 @@ impl ShanchuanApp {
                     )
                     .clicked()
             {
-                self.trigger_receive_check();
+                self.trigger_receive_check(true);
             }
 
             if self.active_token.is_some()

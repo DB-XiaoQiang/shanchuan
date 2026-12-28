@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use chrono::{Local, Utc};
 use eframe::egui;
+use shanchuan_core::ftp_client::FtpSessionPool;
 use shanchuan_core::i18n::{format_bytes, tr, tr_fmt, Language};
 use shanchuan_core::models::{
     AppSettings, HistoryEntry, HistoryKind, NetworkMode, TransferDirection, TransferLogEntry,
@@ -93,6 +94,7 @@ pub enum WorkerEvent {
     },
     ReceiveDone {
         token: Uuid,
+        manual: bool,
         result: Result<ReceiveBatchResult, String>,
         cancelled: bool,
     },
@@ -171,12 +173,15 @@ pub struct ShanchuanApp {
     pub connection_test_result: Option<(bool, String)>,
 
     // Receive polling state
+    receive_pool: Arc<FtpSessionPool>,
     pub receive_checking: bool,
     pub active_receive_token: Option<Uuid>,
     receive_cancel: Arc<AtomicBool>,
     pub last_receive_time: Option<String>,
     pub last_receive_summary: Option<String>,
     last_poll_instant: Instant,
+    receive_consecutive_failures: u32,
+    last_receive_error_logged: Option<(String, Instant)>,
 
     // Signed auto-update state (intranet FTP read-only / external GitHub + relay)
     update_store: UpdateStore,
@@ -318,12 +323,15 @@ impl ShanchuanApp {
             overlay_model: OverlayCardModel::default(),
             testing_connection: false,
             connection_test_result: None,
+            receive_pool: Arc::new(FtpSessionPool::new()),
             receive_checking: false,
             active_receive_token: None,
             receive_cancel: Arc::new(AtomicBool::new(false)),
             last_receive_time: None,
             last_receive_summary: None,
             last_poll_instant: Instant::now() - Duration::from_secs(3600),
+            receive_consecutive_failures: 0,
+            last_receive_error_logged: None,
             update_store,
             update_checking: false,
             update_candidate,
@@ -332,8 +340,9 @@ impl ShanchuanApp {
             update_relay_status,
             update_last_check,
             update_install_pending: false,
-            // Trigger first background check 5 seconds after startup (300s interval -> -295s)
-            last_update_poll_instant: Instant::now() - Duration::from_secs(295),
+            // Trigger first background check 15 seconds after startup (300s interval -> -285s)
+            // so it does not contend with the initial receive poll.
+            last_update_poll_instant: Instant::now() - Duration::from_secs(285),
             update_cancel,
             show_rules_modal: false,
             should_quit: false,
@@ -505,7 +514,16 @@ impl ShanchuanApp {
         }
 
         let mode_changed = self.draft.network_mode != self.settings.network_mode;
+        let ftp_endpoint_changed = self.draft.host != self.settings.host
+            || self.draft.port != self.settings.port
+            || self.draft.username != self.settings.username
+            || self.draft.directory != self.settings.directory;
         self.settings = self.draft.clone();
+        if mode_changed || ftp_endpoint_changed {
+            self.receive_pool.clear();
+            self.receive_consecutive_failures = 0;
+            self.last_receive_error_logged = None;
+        }
         if mode_changed {
             if self.settings.network_mode != NetworkMode::Internal {
                 self.receive_cancel.store(true, Ordering::Relaxed);
@@ -515,7 +533,7 @@ impl ShanchuanApp {
             } else {
                 None
             };
-            self.last_update_poll_instant = Instant::now() - Duration::from_secs(295);
+            self.last_update_poll_instant = Instant::now() - Duration::from_secs(285);
         }
 
         if shortcuts_changed {
@@ -957,7 +975,8 @@ impl ShanchuanApp {
             lang,
         ) {
             Ok(_old_backup) => {
-                // Release single-instance mutex and native overlay before launching updated binary.
+                // Release single-instance mutex, pooled FTP session, and native overlay before launching updated binary.
+                self.receive_pool.clear();
                 self.native_overlay = None;
                 let _ = self.instance_guard.take();
                 match std::process::Command::new(&current_exe).spawn() {
@@ -988,13 +1007,16 @@ impl ShanchuanApp {
         }
     }
 
-    pub fn trigger_receive_check(&mut self) {
+    pub fn trigger_receive_check(&mut self, manual: bool) {
         if self.receive_checking || self.settings.network_mode != NetworkMode::Internal {
             return;
         }
         let lang = self.lang();
         if self.settings.validate_for_direct_ftp(lang).is_some() || self.password.is_empty() {
             return;
+        }
+        if manual {
+            self.receive_consecutive_failures = 0;
         }
         let token = Uuid::new_v4();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1006,18 +1028,26 @@ impl ShanchuanApp {
         let settings = self.settings.clone();
         let password = self.password.clone();
         let root = self.data_root.clone();
+        let pool = Arc::clone(&self.receive_pool);
         let tx = self.event_tx.clone();
 
         thread::spawn(move || {
             let service = FtpReceiveService::new(ReceiveStateStore::new(&root));
             let tx_ev = tx.clone();
-            let outcome =
-                service.receive_pending_with_progress(&settings, &password, &cancel, lang, move |event| {
+            let outcome = service.receive_pending_with_pool(
+                &settings,
+                &password,
+                Some(&pool),
+                &cancel,
+                lang,
+                move |event| {
                     let _ = tx_ev.send(WorkerEvent::ReceiveProgress { token, event });
-                });
+                },
+            );
             let cancelled = cancel.load(Ordering::Relaxed);
             let _ = tx.send(WorkerEvent::ReceiveDone {
                 token,
+                manual,
                 result: outcome,
                 cancelled,
             });
@@ -1452,6 +1482,7 @@ impl ShanchuanApp {
                 }
                 WorkerEvent::ReceiveDone {
                     token,
+                    manual,
                     result: res,
                     cancelled,
                 } => {
@@ -1460,6 +1491,9 @@ impl ShanchuanApp {
                     }
                     self.receive_checking = false;
                     self.active_receive_token = None;
+                    // Measure the next poll interval from completion, not start, so a slow
+                    // timeout never triggers an immediate zero-delay retry storm.
+                    self.last_poll_instant = Instant::now();
                     self.last_receive_time = Some(Local::now().format("%H:%M:%S").to_string());
                     if cancelled {
                         self.last_receive_summary = Some(tr(lang, "receive.phase_cancelled"));
@@ -1476,6 +1510,14 @@ impl ShanchuanApp {
                     } else {
                         match res {
                             Ok(batch) => {
+                                if self.receive_consecutive_failures > 0 {
+                                    self.push_log(
+                                        TransferLogLevel::Info,
+                                        tr(lang, "log.receive_recovered"),
+                                    );
+                                }
+                                self.receive_consecutive_failures = 0;
+                                self.last_receive_error_logged = None;
                                 let count = batch.received.len();
                                 for warn in batch.warnings {
                                     self.push_log(
@@ -1495,12 +1537,23 @@ impl ShanchuanApp {
                                 }
                             }
                             Err(err) => {
-                                self.last_receive_summary =
-                                    Some(tr_fmt(lang, "receive.result_failed", &[&err]));
-                                self.push_log(
-                                    TransferLogLevel::Error,
-                                    tr_fmt(lang, "receive.result_failed", &[&err]),
-                                );
+                                self.receive_consecutive_failures =
+                                    self.receive_consecutive_failures.saturating_add(1);
+                                let formatted = tr_fmt(lang, "receive.result_failed", &[&err]);
+                                self.last_receive_summary = Some(formatted.clone());
+                                let should_log = manual
+                                    || match &self.last_receive_error_logged {
+                                        None => true,
+                                        Some((prev, at)) => {
+                                            prev != &err
+                                                || at.elapsed() >= Duration::from_secs(300)
+                                        }
+                                    };
+                                if should_log {
+                                    self.last_receive_error_logged =
+                                        Some((err.clone(), Instant::now()));
+                                    self.push_log(TransferLogLevel::Error, formatted);
+                                }
                                 if self.progress.direction == TransferDirection::Download
                                     && self.progress.phase.is_active()
                                 {
@@ -1602,14 +1655,20 @@ impl ShanchuanApp {
             }
         }
 
-        // 4. Periodic internal polling
+        // 4. Periodic internal polling (with gentle backoff after consecutive timeouts)
         if self.settings.network_mode == NetworkMode::Internal
             && !self.receive_checking
             && !self.update_install_pending
         {
-            let interval = Duration::from_secs(u64::from(self.settings.receive_interval_seconds.max(2)));
-            if self.last_poll_instant.elapsed() >= interval {
-                self.trigger_receive_check();
+            let base = u64::from(self.settings.receive_interval_seconds.max(2));
+            let effective_secs = match self.receive_consecutive_failures {
+                0 => base,
+                1 => base.max(10),
+                2 => base.max(15),
+                _ => base.max(25),
+            };
+            if self.last_poll_instant.elapsed() >= Duration::from_secs(effective_secs) {
+                self.trigger_receive_check(false);
             }
         }
 

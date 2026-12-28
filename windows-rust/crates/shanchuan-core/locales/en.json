@@ -312,6 +312,7 @@
   "log.overwrite_cleanup_deferred": "Previous backup could not be removed yet (will retry on next check): {0} · {1}",
   "log.receive_cancel_requested": "Requested cancellation of current receive; remote files will be kept",
   "log.receive_cancelled": "Receive cancelled; remote files kept on server",
+  "log.receive_recovered": "Receive polling connection restored",
   "log.clipboard_copied": "Copied to system clipboard",
   "log.hotkey_triggered": "Shortcut triggered; capturing new clipboard content…",
   "log.hotkey_no_change": "No new clipboard content detected; ignored to avoid resending stale data",

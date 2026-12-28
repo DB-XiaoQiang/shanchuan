@@ -85,8 +85,45 @@ public final class FTPTransfer: @unchecked Sendable {
         components.percentEncodedPath = "//" + (segments + [remoteName]).map { $0.addingPercentEncoding(withAllowedCharacters: allowed)! }.joined(separator: "/")
         guard let target = components.url?.absoluteString else { throw FTPTransferError.invalidSettings(L10n.text("FTP 地址无效。")) }
         let config = "user = \(Self.quote(settings.username + ":" + settings.password))\nurl = \(Self.quote(target))\n"
+        let arguments = [
+            "--disable", "--config", "-", "--noproxy", "*", "--proto", "=ftp",
+            "--ftp-create-dirs", "--connect-timeout", "6", "--speed-time", "60",
+            "--speed-limit", "1", "--fail", "--show-error", "--progress-bar",
+            "--upload-file", file.path
+        ]
+        // Busy shared corporate FTP servers occasionally drop a TCP SYN or collide on a small
+        // passive port pool. Retry transient connection/timeout failures quickly with 6s connect cap.
+        let transientExitCodes: Set<Int32> = [7, 18, 28, 55, 56]
+        let maxAttempts = 3
         progress(0)
-        try run(executable: "/usr/bin/curl", arguments: ["--disable", "--config", "-", "--noproxy", "*", "--proto", "=ftp", "--ftp-create-dirs", "--connect-timeout", "15", "--speed-time", "60", "--speed-limit", "1", "--fail", "--show-error", "--progress-bar", "--upload-file", file.path], stdin: Data(config.utf8), progress: progress, secrets: [settings.password, settings.username + ":" + settings.password])
+        var lastError: Error?
+        for attempt in 1...maxAttempts {
+            try checkCancellation()
+            do {
+                try run(
+                    executable: "/usr/bin/curl",
+                    arguments: arguments,
+                    stdin: Data(config.utf8),
+                    progress: progress,
+                    secrets: [settings.password, settings.username + ":" + settings.password]
+                )
+                progress(1)
+                return
+            } catch let error as FTPTransferError {
+                if case .failed(let status, _) = error,
+                   transientExitCodes.contains(status),
+                   attempt < maxAttempts {
+                    lastError = error
+                    for _ in 0..<8 {
+                        try checkCancellation()
+                        Thread.sleep(forTimeInterval: 0.05)
+                    }
+                    continue
+                }
+                throw error
+            }
+        }
+        if let lastError { throw lastError }
         progress(1)
     }
 
@@ -330,10 +367,34 @@ public final class FTPTransfer: @unchecked Sendable {
         lock.lock(); let wasCancelled = cancelled; lock.unlock()
         if wasCancelled { throw FTPTransferError.cancelled }
         if task.terminationStatus != 0 {
-            var detail = String(decoding: diagnostic, as: UTF8.self)
+            var detail = Self.cleanDiagnostic(String(decoding: diagnostic, as: UTF8.self))
             for secret in secrets where !secret.isEmpty { detail = detail.replacingOccurrences(of: secret, with: "[redacted]") }
             throw FTPTransferError.failed(task.terminationStatus, detail.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         return stdoutBox.get()
+    }
+
+    /// Strips `curl --progress-bar` spinner/bar frames (`#=#=#`, `##O#-#`, `-=O=-`) from stderr
+    /// so user-facing failure logs and notifications stay concise and readable.
+    static func cleanDiagnostic(_ raw: String) -> String {
+        let segments = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let progressChars = CharacterSet(charactersIn: "#=-O0123456789.% ")
+        let filtered: [String] = segments.compactMap { line in
+            if let range = line.range(of: "curl:") {
+                let prefix = String(line[..<range.lowerBound])
+                if !prefix.unicodeScalars.contains(where: { !progressChars.contains($0) }) {
+                    return String(line[range.lowerBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                return line
+            }
+            return line.unicodeScalars.contains(where: { !progressChars.contains($0) }) ? line : nil
+        }
+        let cleaned = filtered.joined(separator: "\n")
+        return cleaned.isEmpty ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : cleaned
     }
 }
