@@ -119,14 +119,30 @@ if [[ -n "${SHANCHUAN_UPDATE_FEED:-}" && -n "${SPARKLE_PUBLIC_KEY:-}" ]]; then
     /usr/libexec/PlistBuddy -c 'Add :SUAutomaticallyUpdate bool false' "$APP/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c 'Add :SUAutomaticallyDownloadUpdates bool false' "$APP/Contents/Info.plist"
 fi
+codesign_retry() {
+    local attempt=1
+    local max_attempts=6
+    while true; do
+        if codesign "$@"; then
+            return 0
+        fi
+        if (( attempt >= max_attempts )); then
+            return 1
+        fi
+        print -u2 "codesign 第 ${attempt} 次失败（可能为 Apple 时间戳服务波动），2 秒后重试…"
+        sleep 2
+        (( attempt++ ))
+    done
+}
+
 if [[ "$UNSIGNED_CI" != 1 ]]; then
     # Re-sign nested code from the inside out, preserving Sparkle entitlements.
     SPARKLE="$APP/Contents/Frameworks/Sparkle.framework/Versions/B"
     for NESTED in "$SPARKLE/XPCServices/Downloader.xpc" "$SPARKLE/XPCServices/Installer.xpc" "$SPARKLE/Autoupdate" "$SPARKLE/Updater.app" "$APP/Contents/Frameworks/Sparkle.framework"; do
         [[ -e "$NESTED" ]] || { print -u2 "Sparkle 签名目标缺失：$NESTED"; exit 1; }
-        codesign --force --sign "$SIGNING_IDENTITY" --preserve-metadata=identifier,entitlements --options runtime --timestamp "$NESTED"
+        codesign_retry --force --sign "$SIGNING_IDENTITY" --preserve-metadata=identifier,entitlements --options runtime --timestamp "$NESTED"
     done
-    codesign --force --sign "$SIGNING_IDENTITY" --options runtime --timestamp "$APP"
+    codesign_retry --force --sign "$SIGNING_IDENTITY" --options runtime --timestamp "$APP"
     codesign --verify --deep --strict "$APP"
     if [[ -n "${NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
         /usr/bin/ditto -c -k --keepParent "$APP" "$PACKAGE_WORK/notarize.zip"
@@ -160,7 +176,7 @@ INSTALL
     -fs HFS+ -format UDZO -imagekey zlib-level=9 "$DMG_IMAGE"
 VERIFY_ARGS=()
 if [[ "$UNSIGNED_CI" != 1 ]]; then
-    codesign --sign "$SIGNING_IDENTITY" --timestamp "$DMG_IMAGE"
+    codesign_retry --sign "$SIGNING_IDENTITY" --timestamp "$DMG_IMAGE"
     codesign --verify --strict "$DMG_IMAGE"
     VERIFY_ARGS+=(--signed)
     if [[ -n "${NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
