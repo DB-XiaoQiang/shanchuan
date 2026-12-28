@@ -320,28 +320,57 @@ extension FTPTransfer {
         guard directory.hasPrefix("/"), !segments.contains(".."), !directory.contains("\0"), !directory.contains("\\") else {
             throw FTPTransferError.invalidSettings(L10n.text("远端目录不能包含上级目录路径。"))
         }
+        let fileSize = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let initialStall: TimeInterval = fileSize < 50_000_000 ? 15.0 : 25.0
         let normalized = RelayEndpointValidation.normalize(relay.endpoint)
         let proto = RelayEndpointValidation.allowedCurlProto(for: normalized)
         let url = "\(normalized)/v1/upload?dir=\(RelayEndpointValidation.percentEncodeQuery(directory))&name=\(RelayEndpointValidation.percentEncodeQuery(remoteName))"
         let config = "url = \(Self.quote(url))\nheader = \(Self.quote("Authorization: Bearer " + relay.token))\nheader = \"Content-Type: application/octet-stream\"\n"
         progress(0)
-        let stdoutData = try runCapturingStdout(
-            executable: "/usr/bin/curl",
-            arguments: [
-                "--disable", "--config", "-", "--noproxy", "127.0.0.1,localhost,::1",
-                "--proto", proto, "--max-redirs", "0",
-                "--connect-timeout", "15", "--speed-time", "60", "--speed-limit", "1",
-                "--show-error", "--progress-bar",
-                "--write-out", "\n__SHANCHUAN_HTTP_STATUS__:%{http_code}",
-                "--upload-file", file.path
-            ],
-            stdin: Data(config.utf8),
-            progress: progress,
-            secrets: [relay.token]
-        )
-        let (statusCode, errorCode) = RelayConnectionTest.parseResponse(stdoutData)
-        guard statusCode == 200 else {
+        let arguments = [
+            "--disable", "--config", "-", "--noproxy", "127.0.0.1,localhost,::1",
+            "--proto", proto, "--max-redirs", "0",
+            "--connect-timeout", "10", "--speed-time", "30", "--speed-limit", "1",
+            "--show-error", "--progress-bar",
+            "--write-out", "\n__SHANCHUAN_HTTP_STATUS__:%{http_code}",
+            "--upload-file", file.path
+        ]
+        let transientCurlCodes: Set<Int32> = [7, 18, 28, 52, 55, 56]
+        let maxAttempts = 2
+        var lastError: Error?
+        for attempt in 1...maxAttempts {
+            try checkCancellation()
+            let stdoutData: Data
+            do {
+                stdoutData = try runCapturingStdout(
+                    executable: "/usr/bin/curl",
+                    arguments: arguments,
+                    stdin: Data(config.utf8),
+                    progress: progress,
+                    secrets: [relay.token],
+                    initialStallTimeout: initialStall,
+                    activeStallTimeout: 45.0
+                )
+            } catch let error as FTPTransferError {
+                if case .failed(let status, _) = error,
+                   transientCurlCodes.contains(status),
+                   attempt < maxAttempts {
+                    lastError = error
+                    for _ in 0..<8 {
+                        try checkCancellation()
+                        Thread.sleep(forTimeInterval: 0.05)
+                    }
+                    continue
+                }
+                throw error
+            }
+            let (statusCode, errorCode) = RelayConnectionTest.parseResponse(stdoutData)
+            if statusCode == 200 {
+                progress(1)
+                return
+            }
             let reason: String
+            let retryableUpstream = (statusCode == 502 || statusCode == 503 || statusCode == 504) && errorCode != "ftp_auth_failed" && errorCode != "ftp_directory_unavailable"
             switch statusCode {
             case 401: reason = L10n.text("中继认证失败（401），请检查中继令牌是否与 56 节点一致。")
             case 403: reason = L10n.text("中继节点拒绝写入该目录（403），请检查 56 节点的允许目录白名单。")
@@ -355,8 +384,18 @@ extension FTPTransfer {
             default:
                 reason = L10n.format("中继服务器返回异常状态码（HTTP %@）。", String(statusCode))
             }
-            throw FTPTransferError.failed(Int32(statusCode), reason)
+            let err = FTPTransferError.failed(Int32(statusCode), reason)
+            if retryableUpstream && attempt < maxAttempts {
+                lastError = err
+                for _ in 0..<8 {
+                    try checkCancellation()
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                continue
+            }
+            throw err
         }
+        if let lastError { throw lastError }
         progress(1)
     }
 }

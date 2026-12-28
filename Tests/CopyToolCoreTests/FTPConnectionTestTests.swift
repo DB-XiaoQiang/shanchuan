@@ -95,4 +95,27 @@ final class FTPConnectionTestTests: XCTestCase {
             "curl: (28) Connection time-out"
         )
     }
+
+    func testStallWatchdogTerminatesHungProcessPromptly() {
+        let transfer = FTPTransfer()
+        let start = Date()
+        XCTAssertThrowsError(
+            try transfer.runCapturingStdout(
+                executable: "/bin/sleep",
+                arguments: ["10"],
+                stdin: Data(),
+                progress: { _ in },
+                secrets: [],
+                initialStallTimeout: 0.4,
+                activeStallTimeout: 0.4
+            )
+        ) { error in
+            if case FTPTransferError.failed(let status, _) = error {
+                XCTAssertEqual(status, 28)
+            } else {
+                XCTFail("Expected FTPTransferError.failed(28, ...), got \(error)")
+            }
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 3.0)
+    }
 }

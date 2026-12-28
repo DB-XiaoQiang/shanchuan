@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public struct FTPSettings: Codable, Equatable, Sendable {
     public var host: String
@@ -84,15 +85,18 @@ public final class FTPTransfer: @unchecked Sendable {
         let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
         components.percentEncodedPath = "//" + (segments + [remoteName]).map { $0.addingPercentEncoding(withAllowedCharacters: allowed)! }.joined(separator: "/")
         guard let target = components.url?.absoluteString else { throw FTPTransferError.invalidSettings(L10n.text("FTP 地址无效。")) }
+        let fileSize = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let initialStall: TimeInterval = fileSize < 50_000_000 ? 10.0 : 20.0
         let config = "user = \(Self.quote(settings.username + ":" + settings.password))\nurl = \(Self.quote(target))\n"
         let arguments = [
             "--disable", "--config", "-", "--noproxy", "*", "--proto", "=ftp",
-            "--ftp-create-dirs", "--connect-timeout", "6", "--speed-time", "60",
-            "--speed-limit", "1", "--fail", "--show-error", "--progress-bar",
+            "--ftp-create-dirs", "--ftp-skip-pasv-ip", "--connect-timeout", "6",
+            "--speed-time", "30", "--speed-limit", "1",
+            "--fail", "--show-error", "--progress-bar",
             "--upload-file", file.path
         ]
         // Busy shared corporate FTP servers occasionally drop a TCP SYN or collide on a small
-        // passive port pool. Retry transient connection/timeout failures quickly with 6s connect cap.
+        // passive port pool (where libcurl can otherwise sit in FTP control wait until server idle timeout).
         let transientExitCodes: Set<Int32> = [7, 18, 28, 55, 56]
         let maxAttempts = 3
         progress(0)
@@ -105,7 +109,9 @@ public final class FTPTransfer: @unchecked Sendable {
                     arguments: arguments,
                     stdin: Data(config.utf8),
                     progress: progress,
-                    secrets: [settings.password, settings.username + ":" + settings.password]
+                    secrets: [settings.password, settings.username + ":" + settings.password],
+                    initialStallTimeout: initialStall,
+                    activeStallTimeout: 45.0
                 )
                 progress(1)
                 return
@@ -305,12 +311,46 @@ public final class FTPTransfer: @unchecked Sendable {
         "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\t", with: "\\t").replacingOccurrences(of: "\r", with: "\\r").replacingOccurrences(of: "\n", with: "\\n").replacingOccurrences(of: "\u{000B}", with: "\\v") + "\""
     }
 
-    private func run(executable: String, arguments: [String], stdin: Data, progress: @escaping @Sendable (Double) -> Void, secrets: [String]) throws {
-        _ = try runInternal(executable: executable, arguments: arguments, stdin: stdin, captureStdout: false, progress: progress, secrets: secrets)
+    private func run(
+        executable: String,
+        arguments: [String],
+        stdin: Data,
+        progress: @escaping @Sendable (Double) -> Void,
+        secrets: [String],
+        initialStallTimeout: TimeInterval? = nil,
+        activeStallTimeout: TimeInterval? = nil
+    ) throws {
+        _ = try runInternal(
+            executable: executable,
+            arguments: arguments,
+            stdin: stdin,
+            captureStdout: false,
+            progress: progress,
+            secrets: secrets,
+            initialStallTimeout: initialStallTimeout,
+            activeStallTimeout: activeStallTimeout
+        )
     }
 
-    func runCapturingStdout(executable: String, arguments: [String], stdin: Data, progress: @escaping @Sendable (Double) -> Void, secrets: [String]) throws -> Data {
-        try runInternal(executable: executable, arguments: arguments, stdin: stdin, captureStdout: true, progress: progress, secrets: secrets)
+    func runCapturingStdout(
+        executable: String,
+        arguments: [String],
+        stdin: Data,
+        progress: @escaping @Sendable (Double) -> Void,
+        secrets: [String],
+        initialStallTimeout: TimeInterval? = nil,
+        activeStallTimeout: TimeInterval? = nil
+    ) throws -> Data {
+        try runInternal(
+            executable: executable,
+            arguments: arguments,
+            stdin: stdin,
+            captureStdout: true,
+            progress: progress,
+            secrets: secrets,
+            initialStallTimeout: initialStallTimeout,
+            activeStallTimeout: activeStallTimeout
+        )
     }
 
     private final class StdoutBox: @unchecked Sendable {
@@ -320,7 +360,49 @@ public final class FTPTransfer: @unchecked Sendable {
         func get() -> Data { lock.lock(); defer { lock.unlock() }; return data }
     }
 
-    private func runInternal(executable: String, arguments: [String], stdin: Data, captureStdout: Bool, progress: @escaping @Sendable (Double) -> Void, secrets: [String]) throws -> Data {
+    private final class StallState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var hasRealProgress = false
+        private var lastAdvance = Date()
+        private var stalled = false
+
+        func markProgress() {
+            lock.lock()
+            hasRealProgress = true
+            lastAdvance = Date()
+            lock.unlock()
+        }
+
+        func checkStalled(initialTimeout: TimeInterval?, activeTimeout: TimeInterval?) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if stalled { return true }
+            let elapsed = Date().timeIntervalSince(lastAdvance)
+            let limit = hasRealProgress ? activeTimeout : initialTimeout
+            if let limit, elapsed >= limit {
+                stalled = true
+                return true
+            }
+            return false
+        }
+
+        var didStall: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return stalled
+        }
+    }
+
+    private func runInternal(
+        executable: String,
+        arguments: [String],
+        stdin: Data,
+        captureStdout: Bool,
+        progress: @escaping @Sendable (Double) -> Void,
+        secrets: [String],
+        initialStallTimeout: TimeInterval?,
+        activeStallTimeout: TimeInterval?
+    ) throws -> Data {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: executable)
         task.arguments = arguments
@@ -334,7 +416,32 @@ public final class FTPTransfer: @unchecked Sendable {
         process = task
         do { try task.run() } catch { process = nil; lock.unlock(); throw error }
         lock.unlock()
-        defer { lock.lock(); process = nil; lock.unlock() }
+
+        let stallState = StallState()
+        var watchdog: DispatchSourceTimer?
+        if initialStallTimeout != nil || activeStallTimeout != nil {
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
+            timer.setEventHandler { [weak task] in
+                guard let task, task.isRunning else { return }
+                if stallState.checkStalled(initialTimeout: initialStallTimeout, activeTimeout: activeStallTimeout) {
+                    task.terminate()
+                    let pid = task.processIdentifier
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
+                        if task.isRunning, pid > 0 {
+                            _ = Darwin.kill(pid, SIGKILL)
+                        }
+                    }
+                }
+            }
+            timer.resume()
+            watchdog = timer
+        }
+
+        defer {
+            watchdog?.cancel()
+            lock.lock(); process = nil; lock.unlock()
+        }
         // Config is bounded and small; curl consumes it before starting the transfer.
         do { try input.fileHandleForWriting.write(contentsOf: stdin); try input.fileHandleForWriting.close() }
         catch { task.terminate(); task.waitUntilExit(); throw error }
@@ -359,13 +466,20 @@ public final class FTPTransfer: @unchecked Sendable {
             if let match = expression.matches(in: text, range: NSRange(text.startIndex..., in: text)).last,
                let range = Range(match.range(at: 1), in: text), let percentage = Double(text[range]) {
                 let value = min(0.99, max(lastProgress, percentage / 100))
-                if value > lastProgress { lastProgress = value; progress(value) }
+                if value > lastProgress {
+                    lastProgress = value
+                    stallState.markProgress()
+                    progress(value)
+                }
             }
         }
         stdoutGroup.wait()
         task.waitUntilExit()
         lock.lock(); let wasCancelled = cancelled; lock.unlock()
         if wasCancelled { throw FTPTransferError.cancelled }
+        if stallState.didStall {
+            throw FTPTransferError.failed(28, "curl: (28) Transfer stalled without progress")
+        }
         if task.terminationStatus != 0 {
             var detail = Self.cleanDiagnostic(String(decoding: diagnostic, as: UTF8.self))
             for secret in secrets where !secret.isEmpty { detail = detail.replacingOccurrences(of: secret, with: "[redacted]") }
