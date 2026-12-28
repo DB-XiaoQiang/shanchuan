@@ -2,16 +2,18 @@ use std::ffi::OsStr;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::{null, null_mut};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use eframe::egui;
 use shanchuan_core::i18n::{tr, tr_fmt, Language};
 use shanchuan_core::models::ShortcutOptions;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_NOT_FOUND, HANDLE, HWND,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_NOT_FOUND, HANDLE, HWND, LPARAM,
 };
 use windows_sys::Win32::Security::Credentials::{
     CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
@@ -34,7 +36,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetMessageW, PostThreadMessageW, MSG, WM_HOTKEY, WM_QUIT,
+    EnumThreadWindows, GetMessageW, GetWindow, GetWindowTextLengthW, GetWindowTextW, IsIconic,
+    IsWindow, IsWindowVisible, PostMessageW, PostThreadMessageW, GW_OWNER, MSG, WM_HOTKEY,
+    WM_PAINT, WM_QUIT,
 };
 
 use super::{ClipboardContent, CredentialStoreBackend, HotkeyEvent, HotkeyHandle, TrayCommand};
@@ -48,6 +52,142 @@ const HOTKEY_PASTE_ID: i32 = 2;
 
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Wakes the main eframe/winit event loop even when the main window is minimized or hidden
+/// to the system tray (`SW_HIDE`), where Win32 stops synthesizing `WM_PAINT` from `RedrawWindow`.
+#[derive(Clone)]
+pub struct MainWindowWaker {
+    ctx: egui::Context,
+    hwnd: Arc<AtomicIsize>,
+}
+
+impl MainWindowWaker {
+    pub fn new(ctx: egui::Context) -> Self {
+        Self {
+            ctx,
+            hwnd: Arc::new(AtomicIsize::new(0)),
+        }
+    }
+
+    pub fn bind_current_thread_window(&self) {
+        if self.hwnd.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        if let Some(hwnd) = find_main_window_on_current_thread() {
+            self.hwnd.store(hwnd as isize, Ordering::SeqCst);
+        }
+    }
+
+    pub fn wake(&self) {
+        self.ctx.request_repaint();
+        let raw = self.hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            let hwnd = raw as HWND;
+            unsafe {
+                if IsWindow(hwnd) != 0 && (IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0) {
+                    PostMessageW(hwnd, WM_PAINT, 0, 0);
+                }
+            }
+        }
+    }
+}
+
+/// Periodic low-overhead pump that keeps receive polling, auto-update polling, and desktop
+/// progress notification updates alive while the main window is hidden to the tray or minimized.
+pub struct HiddenWindowHeartbeat {
+    stop: Arc<AtomicBool>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl HiddenWindowHeartbeat {
+    pub fn start(waker: MainWindowWaker) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let join = thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                let raw = waker.hwnd.load(Ordering::Acquire);
+                let hidden_or_minimized = if raw != 0 {
+                    let hwnd = raw as HWND;
+                    unsafe {
+                        IsWindow(hwnd) != 0 && (IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0)
+                    }
+                } else {
+                    false
+                };
+                if hidden_or_minimized {
+                    unsafe {
+                        PostMessageW(raw as HWND, WM_PAINT, 0, 0);
+                    }
+                    thread::sleep(Duration::from_millis(160));
+                } else {
+                    thread::sleep(Duration::from_millis(320));
+                }
+            }
+        });
+        Self {
+            stop,
+            join: Some(join),
+        }
+    }
+}
+
+impl Drop for HiddenWindowHeartbeat {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.join.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct EnumMainWindowState {
+    matched_title: HWND,
+    fallback_visible: HWND,
+}
+
+unsafe extern "system" fn enum_thread_window_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let state = &mut *(lparam as *mut EnumMainWindowState);
+    if !GetWindow(hwnd, GW_OWNER).is_null() {
+        return 1;
+    }
+    let len = GetWindowTextLengthW(hwnd);
+    if len > 0 {
+        let mut buf = vec![0u16; (len as usize) + 1];
+        let copied = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if copied > 0 {
+            let title = String::from_utf16_lossy(&buf[..copied as usize]);
+            if title == "闪传" || title == "Shanchuan" {
+                state.matched_title = hwnd;
+                return 0;
+            }
+        }
+    }
+    if state.fallback_visible.is_null() && IsWindowVisible(hwnd) != 0 {
+        state.fallback_visible = hwnd;
+    }
+    1
+}
+
+fn find_main_window_on_current_thread() -> Option<HWND> {
+    let mut state = EnumMainWindowState {
+        matched_title: null_mut(),
+        fallback_visible: null_mut(),
+    };
+    unsafe {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(enum_thread_window_proc),
+            (&mut state as *mut EnumMainWindowState) as LPARAM,
+        );
+    }
+    if !state.matched_title.is_null() {
+        Some(state.matched_title)
+    } else if !state.fallback_visible.is_null() {
+        Some(state.fallback_visible)
+    } else {
+        None
+    }
 }
 
 pub struct SingleInstanceGuard {
@@ -497,7 +637,11 @@ impl Drop for HotkeyThreadGuard {
     }
 }
 
-pub fn register_hotkeys_impl(options: &ShortcutOptions, lang: Language) -> HotkeyHandle {
+pub fn register_hotkeys_impl(
+    options: &ShortcutOptions,
+    lang: Language,
+    waker: MainWindowWaker,
+) -> HotkeyHandle {
     let (tx, rx) = mpsc::channel();
     if !options.enabled {
         return HotkeyHandle::new(rx, tr(lang, "log.hotkey_disabled"), Box::new(()));
@@ -548,9 +692,11 @@ pub fn register_hotkeys_impl(options: &ShortcutOptions, lang: Language) -> Hotke
                 match msg.wParam as i32 {
                     HOTKEY_COPY_ID => {
                         let _ = tx.send(HotkeyEvent::CopyTriggered);
+                        waker.wake();
                     }
                     HOTKEY_PASTE_ID => {
                         let _ = tx.send(HotkeyEvent::PasteTriggered);
+                        waker.wake();
                     }
                     _ => {}
                 }
@@ -584,22 +730,32 @@ pub struct TrayController {
     pub commands: mpsc::Receiver<TrayCommand>,
     _tray: TrayIcon,
     show_item: MenuItem,
+    progress_item: MenuItem,
     quit_item: MenuItem,
 }
 
 impl TrayController {
-    pub fn new(lang: Language) -> Option<Self> {
+    pub fn new(lang: Language, waker: MainWindowWaker) -> Option<Self> {
         let icon_bytes = include_bytes!("../../assets/app.png");
         let img = image::load_from_memory(icon_bytes).ok()?.to_rgba8();
         let (w, h) = img.dimensions();
         let icon = Icon::from_rgba(img.into_raw(), w, h).ok()?;
 
         let show_id = MenuId::new("show_window");
+        let progress_id = MenuId::new("show_progress_card");
         let quit_id = MenuId::new("quit_app");
-        let show_item = MenuItem::with_id(show_id.clone(), tr(lang, "action.show_window"), true, None);
+        let show_item =
+            MenuItem::with_id(show_id.clone(), tr(lang, "action.show_window"), true, None);
+        let progress_item = MenuItem::with_id(
+            progress_id.clone(),
+            tr(lang, "action.show_progress_card"),
+            true,
+            None,
+        );
         let quit_item = MenuItem::with_id(quit_id.clone(), tr(lang, "action.quit"), true, None);
         let menu = Menu::new();
         let _ = menu.append(&show_item);
+        let _ = menu.append(&progress_item);
         let _ = menu.append(&quit_item);
 
         let tray = TrayIconBuilder::new()
@@ -611,13 +767,19 @@ impl TrayController {
 
         let (tx, rx) = mpsc::channel();
         let tx_menu = tx.clone();
+        let waker_menu = waker.clone();
         thread::spawn(move || {
             let menu_rx = MenuEvent::receiver();
             while let Ok(event) = menu_rx.recv() {
                 if event.id == show_id {
                     let _ = tx_menu.send(TrayCommand::ShowWindow);
+                    waker_menu.wake();
+                } else if event.id == progress_id {
+                    let _ = tx_menu.send(TrayCommand::ShowProgressCard);
+                    waker_menu.wake();
                 } else if event.id == quit_id {
                     let _ = tx_menu.send(TrayCommand::Quit);
+                    waker_menu.wake();
                     break;
                 }
             }
@@ -633,6 +795,7 @@ impl TrayController {
                 } = event
                 {
                     let _ = tx.send(TrayCommand::ShowWindow);
+                    waker.wake();
                 }
             }
         });
@@ -641,12 +804,15 @@ impl TrayController {
             commands: rx,
             _tray: tray,
             show_item,
+            progress_item,
             quit_item,
         })
     }
 
     pub fn update_language(&mut self, lang: Language) {
         self.show_item.set_text(tr(lang, "action.show_window"));
+        self.progress_item
+            .set_text(tr(lang, "action.show_progress_card"));
         self.quit_item.set_text(tr(lang, "action.quit"));
         let _ = self._tray.set_tooltip(Some(tr(lang, "app.name")));
     }

@@ -11,3 +11,5 @@ pub mod relay_client;
 pub mod safe_zip;
 pub mod stores;
 pub mod transfer;
+#[cfg(feature = "updater")]
+pub mod updater;

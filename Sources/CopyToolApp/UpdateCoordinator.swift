@@ -74,6 +74,7 @@ private struct GitHubLatestRelease: Decodable {
     @Published private(set) var lastCheckCompletedAt: Date?
     var currentVersion: String
     var ftpSettings: () -> FTPSettings? = { nil }
+    var relayConfig: () -> (TransportMode, RelaySettings)? = { nil }
     var businessIsBusy: () -> Bool = { false }
     var install: ((String) -> Bool)?
     var installationMayBegin: (() -> Void)?
@@ -200,7 +201,7 @@ private struct GitHubLatestRelease: Decodable {
     }
     private func selectedAssets(_ release: VerifiedRelease) -> [ReleaseAsset] {
         release.manifest.assets.filter {
-            (channel.requiresWindowsAssets && $0.platform == "windows" && $0.arch == "x64" && ["velopack-full", "velopack-feed"].contains($0.kind)) ||
+            (channel.requiresWindowsAssets && $0.platform == "windows" && $0.arch == "x64" && ["velopack-full", "velopack-feed", "rust-zip"].contains($0.kind)) ||
             ($0.platform == "macos" && $0.arch == "arm64" && ["sparkle-zip", "appcast"].contains($0.kind))
         }
     }
@@ -356,8 +357,24 @@ private struct GitHubLatestRelease: Decodable {
     private func beginRelay() {
         guard channel.allowsRelay else { return }
         guard !isRelaying, !waitingForInstallation, let verified = release else { return }
-        guard let settings = ftpSettings(), !settings.host.isEmpty else { relayStatusSource = L10n.snapshot("等待配置 FTP 后转发更新"); return }
-        let identity = Self.endpointIdentity(settings) + ":" + verified.manifest.version + ":" + verified.identity
+        let relayChoice = relayConfig()
+        let settings = ftpSettings()
+        let hasDirect = settings.map { !$0.host.isEmpty } ?? false
+        let hasRelay: Bool = {
+            guard let (mode, relay) = relayChoice, mode != .direct else { return false }
+            return RelayEndpointValidation.validate(relay.endpoint) == nil
+                && RelayEndpointValidation.validateToken(relay.token) == nil
+        }()
+        guard hasDirect || hasRelay, let baseSettings = settings else {
+            relayStatusSource = L10n.snapshot("等待配置 FTP 后转发更新"); return
+        }
+        let identitySeed: String
+        if let (mode, relay) = relayChoice, mode == .relay {
+            identitySeed = UpdateVerifier.sha256(Data("relay:\(RelayEndpointValidation.normalize(relay.endpoint))|\(baseSettings.directory)".utf8))
+        } else {
+            identitySeed = Self.endpointIdentity(baseSettings)
+        }
+        let identity = identitySeed + ":" + verified.manifest.version + ":" + verified.identity
         guard !state.relayed.contains(identity) else { relayStatusSource = L10n.snapshot("Windows 更新已投递（不代表内网已安装）"); return }
         isRelaying = true; relayStatusSource = L10n.snapshot("等待空闲后转发 Windows 更新")
         relayTask = Task {
@@ -366,26 +383,58 @@ private struct GitHubLatestRelease: Decodable {
                 while businessIsBusy() { try await Task.sleep(nanoseconds: 500_000_000) }
                 let directory = cacheDirectory(version: verified.manifest.version, identity: verified.identity)
                 try await Task.detached(priority: .utility) { try UpdateVerifier.verifyWindowsFeed(verified, directory: directory) }.value
-                let assets = verified.manifest.assets.filter { $0.platform == "windows" && $0.arch == "x64" && ["velopack-full", "velopack-feed"].contains($0.kind) }
-                let names = assets.map(\.name) + ["update-manifest.json", "update-manifest.sig"]
-                let batch = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-                var destination = settings
-                destination.directory = settings.directory.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                destination.directory = "/" + destination.directory + (destination.directory.isEmpty ? "" : "/") + "shanchuan_updates/stable/win-x64/\(verified.manifest.version)/\(batch)"
-                for name in names {
-                    try Task.checkCancellation()
-                    while businessIsBusy() { try await Task.sleep(nanoseconds: 500_000_000) }
-                    relayStatusSource = L10n.snapshotFormat("正在转发 Windows 更新：%@", String(describing: name))
-                    let file = directory.appendingPathComponent(name)
-                    let frozenDestination = destination
-                    if let testUpload { try await testUpload(file, name, frozenDestination); continue }
-                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                        relayQueue.async {
-                            UpdateTransferGate.shared.beginUpdate(); defer { UpdateTransferGate.shared.end() }
-                            do {
-                                try FTPTransfer().upload(file: file, remoteName: name, settings: frozenDestination, progress: { _ in })
-                                continuation.resume()
-                            } catch { continuation.resume(throwing: error) }
+                let baseDir = baseSettings.directory.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                let rootPrefix = "/" + baseDir + (baseDir.isEmpty ? "" : "/")
+
+                // Build relay targets: legacy Velopack (win-x64) + optional Rust native (win-rust-x64).
+                var targets: [(subpath: String, names: [String])] = []
+                let velopackAssets = verified.manifest.assets.filter { $0.platform == "windows" && $0.arch == "x64" && ["velopack-full", "velopack-feed"].contains($0.kind) }
+                if !velopackAssets.isEmpty {
+                    let batch = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+                    targets.append((rootPrefix + "shanchuan_updates/stable/win-x64/\(verified.manifest.version)/\(batch)",
+                                    velopackAssets.map(\.name) + ["update-manifest.json", "update-manifest.sig"]))
+                }
+                if let rustAsset = verified.manifest.asset(platform: "windows", arch: "x64", kind: "rust-zip") {
+                    try await Self.verifyAsset(directory.appendingPathComponent(rustAsset.name), asset: rustAsset)
+                    let batch = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+                    targets.append((rootPrefix + "shanchuan_updates/stable/win-rust-x64/\(verified.manifest.version)/\(batch)",
+                                    [rustAsset.name, "update-manifest.json", "update-manifest.sig"]))
+                }
+
+                let useRelay: Bool = {
+                    guard testUpload == nil, let (mode, _) = relayChoice else { return false }
+                    switch mode {
+                    case .direct: return false
+                    case .relay: return hasRelay
+                    case .auto:
+                        guard hasRelay else { return false }
+                        return !RelayConnectionProbe.isDirectFTPReachable(host: baseSettings.host, port: baseSettings.port, timeoutSeconds: 2.0)
+                    }
+                }()
+
+                for target in targets {
+                    var destination = baseSettings
+                    destination.directory = target.subpath
+                    for name in target.names {
+                        try Task.checkCancellation()
+                        while businessIsBusy() { try await Task.sleep(nanoseconds: 500_000_000) }
+                        relayStatusSource = L10n.snapshotFormat("正在转发 Windows 更新：%@", String(describing: name))
+                        let file = directory.appendingPathComponent(name)
+                        let frozenDestination = destination
+                        if let testUpload { try await testUpload(file, name, frozenDestination); continue }
+                        let frozenRelay = relayChoice?.1
+                        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                            relayQueue.async {
+                                UpdateTransferGate.shared.beginUpdate(); defer { UpdateTransferGate.shared.end() }
+                                do {
+                                    if useRelay, let relay = frozenRelay {
+                                        try FTPTransfer().uploadViaRelay(file: file, directory: frozenDestination.directory, remoteName: name, relay: relay, progress: { _ in })
+                                    } else {
+                                        try FTPTransfer().upload(file: file, remoteName: name, settings: frozenDestination, progress: { _ in })
+                                    }
+                                    continuation.resume()
+                                } catch { continuation.resume(throwing: error) }
+                            }
                         }
                     }
                 }

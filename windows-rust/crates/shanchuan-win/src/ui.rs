@@ -5,12 +5,12 @@ use shanchuan_core::exclusions::DirectoryExclusions;
 use shanchuan_core::i18n::{format_bytes, tr, tr_fmt, Language};
 use shanchuan_core::models::{
     HistoryEntry, HistoryKind, NetworkMode, ReceiveConflictPolicy, ShortcutBinding,
-    TransferDirection, TransferLogLevel, TransferPhase, TransportMode, MOD_ALT, MOD_CONTROL,
-    MOD_SHIFT, MOD_WIN,
+    TransferDirection, TransferLogLevel, TransportMode, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
 };
 use shanchuan_core::network_policy::display_mode;
 
 use crate::app::{HistoryFilter, NavPage, ShanchuanApp};
+use crate::overlay::{OverlayAction, OverlayTone};
 
 impl eframe::App for ShanchuanApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -50,8 +50,9 @@ impl eframe::App for ShanchuanApp {
             NavPage::Settings => self.render_settings_page(ui),
         });
 
-        // Floating top-right transfer progress card
-        if self.settings.show_transfer_progress && self.progress.phase != TransferPhase::Idle {
+        // On Windows, progress renders in a dedicated non-activating Win32 top-right desktop
+        // notification window; on non-Windows builds, fall back to the in-window floating card.
+        if !self.has_native_overlay() && self.overlay_model.visible {
             self.render_progress_card(ctx);
         }
 
@@ -60,11 +61,15 @@ impl eframe::App for ShanchuanApp {
             self.render_rules_modal(ctx);
         }
 
-        // Keep background polling and progress responsive without spinning CPU
-        let repaint_interval = if self.progress.phase.is_active() || self.receive_checking {
-            Duration::from_millis(120)
+        // Keep background polling, preview animation, and progress responsive without spinning CPU
+        let repaint_interval = if self.progress.phase.is_active()
+            || self.overlay_controller.is_previewing()
+            || self.receive_checking
+            || self.update_checking
+        {
+            Duration::from_millis(100)
         } else {
-            Duration::from_millis(500)
+            Duration::from_millis(450)
         };
         ctx.request_repaint_after(repaint_interval);
     }
@@ -178,7 +183,95 @@ impl ShanchuanApp {
                 };
                 ui.label(RichText::new(status_line).small().weak());
             }
+
+            ui.add_space(6.0);
+            self.render_sidebar_update_panel(ui);
         });
+    }
+
+    fn render_sidebar_update_panel(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang();
+        let ctx = ui.ctx().clone();
+        egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .stroke(Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr(lang, "update.panel_title")).small().strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                .small()
+                                .weak(),
+                        );
+                    });
+                });
+                ui.add_space(2.0);
+                let status_color = if self.update_candidate.is_some() {
+                    Color32::from_rgb(56, 178, 96)
+                } else {
+                    ui.visuals().weak_text_color()
+                };
+                ui.label(RichText::new(&self.update_status).small().color(status_color));
+
+                if let Some(dl) = &self.update_download {
+                    let frac = if dl.total_bytes > 0 {
+                        (dl.downloaded_bytes as f32 / dl.total_bytes as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_height(6.0)
+                            .animate(dl.is_verifying || dl.total_bytes == 0),
+                    );
+                }
+
+                if let Some(relay) = &self.update_relay_status {
+                    ui.label(RichText::new(relay).small().weak());
+                }
+
+                ui.add_space(4.0);
+                if let Some(cand) = &self.update_candidate {
+                    let can_install = !self.update_checking && !self.update_install_pending;
+                    let install_btn = egui::Button::new(
+                        RichText::new(tr(lang, "action.install_update"))
+                            .small()
+                            .color(Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(Color32::from_rgb(38, 128, 224));
+                    if ui
+                        .add_enabled(can_install, install_btn)
+                        .on_hover_text(&cand.manifest.release_notes)
+                        .clicked()
+                    {
+                        self.request_install_update(&ctx);
+                    }
+                    ui.add_space(2.0);
+                }
+
+                let check_label = if self.update_checking {
+                    tr(lang, "action.checking_update")
+                } else {
+                    tr(lang, "action.check_update")
+                };
+                let can_check = !self.update_checking
+                    && !self.update_install_pending
+                    && self.settings.network_mode != NetworkMode::Unconfigured;
+                if ui
+                    .add_enabled(
+                        can_check,
+                        egui::Button::new(RichText::new(check_label).small()),
+                    )
+                    .clicked()
+                {
+                    self.trigger_update_check(true);
+                }
+            });
     }
 
     fn render_history_page(&mut self, ui: &mut egui::Ui) {
@@ -778,15 +871,25 @@ impl ShanchuanApp {
                 ui.separator();
 
                 // 7. Other general options
-                if ui
-                    .checkbox(
-                        &mut self.draft.show_transfer_progress,
-                        tr(lang, "settings.show_progress"),
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.draft.show_transfer_progress,
+                            tr(lang, "settings.show_progress"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui.button(tr(lang, "action.preview_progress")).clicked() {
+                        self.preview_progress_card();
+                    }
+                });
+                ui.label(
+                    RichText::new(tr(lang, "settings.show_progress_hint"))
+                        .small()
+                        .weak(),
+                );
                 if ui
                     .checkbox(
                         &mut self.draft.restore_on_resend,
@@ -821,6 +924,79 @@ impl ShanchuanApp {
                     .small()
                     .weak(),
                 );
+
+                ui.add_space(8.0);
+                ui.separator();
+
+                // 8. Application Updates
+                let ctx = ui.ctx().clone();
+                ui.label(RichText::new(tr(lang, "settings.section_update")).strong());
+                ui.label(
+                    RichText::new(tr_fmt(
+                        lang,
+                        "update.current_version",
+                        &[env!("CARGO_PKG_VERSION")],
+                    ))
+                    .small(),
+                );
+                ui.label(RichText::new(&self.update_status).small());
+                if let Some(relay) = &self.update_relay_status {
+                    ui.label(RichText::new(relay).small().weak());
+                }
+                if let Some(last) = &self.update_last_check {
+                    ui.label(
+                        RichText::new(tr_fmt(lang, "settings.update_last_check", &[last]))
+                            .small()
+                            .weak(),
+                    );
+                }
+                if let Some(cand) = &self.update_candidate {
+                    if !cand.manifest.release_notes.trim().is_empty() {
+                        egui::Frame::new()
+                            .fill(ui.visuals().faint_bg_color)
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(&cand.manifest.release_notes).small());
+                            });
+                    }
+                }
+                ui.horizontal(|ui| {
+                    let check_label = if self.update_checking {
+                        tr(lang, "action.checking_update")
+                    } else {
+                        tr(lang, "action.check_update")
+                    };
+                    if ui
+                        .add_enabled(
+                            !self.update_checking
+                                && !self.update_install_pending
+                                && self.settings.network_mode != NetworkMode::Unconfigured,
+                            egui::Button::new(check_label),
+                        )
+                        .clicked()
+                    {
+                        self.trigger_update_check(true);
+                    }
+                    if self.update_candidate.is_some() {
+                        let install_btn = egui::Button::new(
+                            RichText::new(tr(lang, "action.install_update"))
+                                .color(Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(Color32::from_rgb(38, 128, 224));
+                        if ui
+                            .add_enabled(
+                                !self.update_checking && !self.update_install_pending,
+                                install_btn,
+                            )
+                            .clicked()
+                        {
+                            self.request_install_update(&ctx);
+                        }
+                    }
+                });
+                ui.label(RichText::new(tr(lang, "settings.update_hint")).small().weak());
             });
 
         if changed {
@@ -881,25 +1057,18 @@ impl ShanchuanApp {
     }
 
     fn render_progress_card(&mut self, ctx: &egui::Context) {
-        let lang = self.lang();
-        let is_download = self.progress.direction == TransferDirection::Download;
-        let card_title = if is_download {
-            tr(lang, "progress.card_title_receive")
-        } else {
-            tr(lang, "progress.card_title")
+        let model = self.overlay_model.clone();
+        if !model.visible {
+            return;
+        }
+        let phase_color = match model.tone {
+            OverlayTone::Success => Color32::from_rgb(56, 178, 96),
+            OverlayTone::Error => Color32::from_rgb(225, 76, 76),
+            OverlayTone::Muted => Color32::from_gray(150),
+            OverlayTone::Active => Color32::from_rgb(76, 158, 255),
         };
-        let phase_label = match (is_download, self.progress.phase) {
-            (true, TransferPhase::Completed) => tr(lang, "receive.phase_completed"),
-            (true, TransferPhase::Failed) => tr(lang, "receive.phase_failed"),
-            (true, TransferPhase::Cancelled) => tr(lang, "receive.phase_cancelled"),
-            (_, phase) => phase.label(lang),
-        };
-        let phase_color = match self.progress.phase {
-            TransferPhase::Completed => Color32::from_rgb(56, 178, 96),
-            TransferPhase::Failed => Color32::from_rgb(225, 76, 76),
-            TransferPhase::Cancelled | TransferPhase::Cancelling => Color32::from_gray(150),
-            _ => Color32::from_rgb(76, 158, 255),
-        };
+
+        let mut pending_action: Option<OverlayAction> = None;
 
         egui::Area::new(egui::Id::new("floating_progress_card"))
             .anchor(egui::Align2::RIGHT_TOP, [-16.0, 16.0])
@@ -909,120 +1078,75 @@ impl ShanchuanApp {
                     .stroke(Stroke::new(1.0_f32, Color32::from_gray(70)))
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
-                        ui.set_width(320.0);
+                        ui.set_width(336.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(card_title).strong());
+                            ui.label(RichText::new(&model.header_title).strong());
+                            if let Some(badge) = &model.preview_badge {
+                                ui.label(
+                                    RichText::new(badge)
+                                        .small()
+                                        .color(Color32::from_rgb(125, 185, 255)),
+                                );
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if self.progress.phase.is_terminal()
-                                        && ui.small_button("×").clicked()
-                                    {
-                                        self.progress.phase = TransferPhase::Idle;
+                                    if ui.small_button("×").clicked() {
+                                        pending_action = Some(OverlayAction::Dismiss {
+                                            task_id: model.task_id,
+                                            is_preview: model.is_preview,
+                                        });
                                     }
                                 },
                             );
                         });
-                        if !self.progress.title.is_empty() {
-                            let display_title = if self.privacy_mode {
-                                tr(lang, "history.privacy_masked")
-                            } else {
-                                truncate_line(&self.progress.title, 38)
-                            };
-                            ui.label(RichText::new(display_title).strong());
-                        }
+                        ui.label(RichText::new(truncate_line(&model.item_title, 40)).strong());
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&phase_label).color(phase_color));
-                            if let Some(f) = self.progress.fraction {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(format!("{:.0}%", (f * 100.0).clamp(0.0, 100.0)));
-                                    },
-                                );
-                            }
+                            ui.label(RichText::new(&model.phase_label).color(phase_color));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(RichText::new(&model.progress_label).small().weak());
+                                },
+                            );
                         });
 
-                        let indeterminate = self.progress.phase.is_active()
-                            && self.progress.fraction.is_none();
-                        let bar_value = if indeterminate {
+                        let bar_value = if model.indeterminate {
                             0.35_f32
                         } else {
-                            self.progress.fraction.unwrap_or(0.0) as f32
+                            model.fraction.unwrap_or(0.0) as f32
                         };
                         let mut bar = egui::ProgressBar::new(bar_value);
-                        if indeterminate {
+                        if model.indeterminate {
                             bar = bar.animate(true);
                         }
                         ui.add(bar);
 
-                        if self.progress.total_bytes > 0 {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} / {}",
-                                    format_bytes(self.progress.uploaded_bytes),
-                                    format_bytes(self.progress.total_bytes)
-                                ))
-                                .small()
-                                .weak(),
-                            );
-                        } else if self.progress.uploaded_bytes > 0 {
-                            ui.label(
-                                RichText::new(format_bytes(self.progress.uploaded_bytes))
-                                    .small()
-                                    .weak(),
-                            );
-                        } else if self.progress.phase == TransferPhase::Preparing {
-                            ui.label(RichText::new(tr(lang, "progress.calculating")).small().weak());
+                        if !model.bytes_label.is_empty() {
+                            ui.label(RichText::new(&model.bytes_label).small().weak());
                         }
-
-                        if !self.progress.detail.is_empty() && !self.privacy_mode {
-                            ui.label(RichText::new(&self.progress.detail).small());
+                        if !model.detail_label.is_empty() {
+                            ui.label(RichText::new(&model.detail_label).small());
                         }
 
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
-                            let queue_text = if is_download {
-                                if self.progress.queued_count > 0 {
-                                    tr_fmt(
-                                        lang,
-                                        "progress.receive_remaining",
-                                        &[&self.progress.queued_count.to_string()],
-                                    )
-                                } else {
-                                    tr(lang, "progress.receive_no_remaining")
-                                }
-                            } else if self.progress.queued_count > 0 {
-                                tr_fmt(
-                                    lang,
-                                    "progress.queued",
-                                    &[&self.progress.queued_count.to_string()],
-                                )
-                            } else {
-                                tr(lang, "progress.no_queued")
-                            };
-                            ui.label(RichText::new(queue_text).small().weak());
+                            ui.label(RichText::new(&model.queue_label).small().weak());
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if self.progress.phase.is_active() {
-                                        let cancel_label = if is_download {
-                                            tr(lang, "action.cancel_receive")
-                                        } else {
-                                            tr(lang, "action.cancel_transfer")
-                                        };
+                                    if let Some(cancel_label) = &model.cancel_label {
                                         if ui
                                             .add_enabled(
-                                                self.progress.phase != TransferPhase::Cancelling,
+                                                model.cancel_enabled,
                                                 egui::Button::new(cancel_label),
                                             )
                                             .clicked()
                                         {
-                                            if is_download {
-                                                self.cancel_active_receive();
-                                            } else {
-                                                self.cancel_all_transfers();
-                                            }
+                                            pending_action = Some(OverlayAction::Cancel {
+                                                task_id: model.task_id,
+                                                is_preview: model.is_preview,
+                                            });
                                         }
                                     }
                                 },
@@ -1030,6 +1154,10 @@ impl ShanchuanApp {
                         });
                     });
             });
+
+        if let Some(action) = pending_action {
+            self.handle_overlay_action(action);
+        }
     }
 }
 

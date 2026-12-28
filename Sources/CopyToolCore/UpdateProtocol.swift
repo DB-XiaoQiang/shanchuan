@@ -73,7 +73,7 @@ public enum UpdateVerifier {
         }
         _ = try ReleaseVersion(manifest.version)
         var names = Set<String>(); var kinds = Set<String>()
-        let windowsKinds: Set<String> = ["velopack-full", "velopack-feed", "setup", "portable"]
+        let windowsKinds: Set<String> = ["velopack-full", "velopack-feed", "setup", "portable", "rust-zip"]
         let macosKinds: Set<String> = ["sparkle-zip", "dmg", "appcast"]
         for asset in manifest.assets {
             let supported = (asset.platform == "windows" && asset.arch == "x64" && windowsKinds.contains(asset.kind)) ||

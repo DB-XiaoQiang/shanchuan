@@ -5,7 +5,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use chrono::Local;
+use chrono::{Local, Utc};
 use eframe::egui;
 use shanchuan_core::i18n::{format_bytes, tr, tr_fmt, Language};
 use shanchuan_core::models::{
@@ -22,12 +22,19 @@ use shanchuan_core::stores::{
 use shanchuan_core::transfer::{
     validate_transfer_credentials, FtpTransferService, TransferRoute,
 };
+use shanchuan_core::updater::{
+    apply_verified_update_to_exe, check_external_github_update, receive_internal_update,
+    relay_update_to_ftp, UpdateDownloadProgress, UpdateManifestVerifier, UpdateStore,
+    VerifiedRustUpdate,
+};
 use uuid::Uuid;
 
+use crate::overlay::{OverlayAction, OverlayCardModel, ProgressOverlayController};
 use crate::platform::{
-    apply_shortcuts, clipboard_sequence_number, read_clipboard, send_native_copy,
-    send_native_paste, set_start_with_windows, write_clipboard_files, write_clipboard_text,
-    ClipboardContent, CredentialStoreBackend, HotkeyEvent, HotkeyHandle, SingleInstanceGuard,
+    apply_shortcuts, clipboard_sequence_number, new_main_window_waker, read_clipboard,
+    send_native_copy, send_native_paste, set_start_with_windows, write_clipboard_files,
+    write_clipboard_text, ClipboardContent, CredentialStoreBackend, HiddenWindowHeartbeat,
+    HotkeyEvent, HotkeyHandle, MainWindowWaker, NativeProgressOverlay, SingleInstanceGuard,
     SystemCredentialStore, TrayCommand, TrayController,
 };
 
@@ -89,7 +96,30 @@ pub enum WorkerEvent {
         result: Result<ReceiveBatchResult, String>,
         cancelled: bool,
     },
+    UpdateProgress(UpdateDownloadProgress),
+    UpdateCheckDone {
+        manual: bool,
+        mode: NetworkMode,
+        candidate: Option<Box<VerifiedRustUpdate>>,
+        relayed_version: Option<String>,
+        relay_error: Option<String>,
+        check_error: Option<String>,
+    },
     ClipboardCaptured(Option<ClipboardContent>),
+}
+
+#[derive(Clone)]
+struct EventSender {
+    tx: mpsc::Sender<WorkerEvent>,
+    waker: MainWindowWaker,
+}
+
+impl EventSender {
+    fn send(&self, event: WorkerEvent) -> bool {
+        let ok = self.tx.send(event).is_ok();
+        self.waker.wake();
+        ok
+    }
 }
 
 struct QueuedTask {
@@ -105,7 +135,7 @@ pub struct ShanchuanApp {
     history_store: HistoryStore,
     log_store: TransferLogStore,
     credential_store: Box<dyn CredentialStoreBackend>,
-    _instance_guard: SingleInstanceGuard,
+    instance_guard: Option<SingleInstanceGuard>,
 
     pub page: NavPage,
     pub settings: AppSettings,
@@ -133,7 +163,8 @@ pub struct ShanchuanApp {
     pub active_token: Option<Uuid>,
     active_cancel: Arc<AtomicBool>,
     pub progress: TransferProgressSnapshot,
-    progress_terminal_at: Option<Instant>,
+    pub overlay_controller: ProgressOverlayController,
+    pub overlay_model: OverlayCardModel,
 
     // Connection test state
     pub testing_connection: bool,
@@ -147,18 +178,33 @@ pub struct ShanchuanApp {
     pub last_receive_summary: Option<String>,
     last_poll_instant: Instant,
 
+    // Signed auto-update state (intranet FTP read-only / external GitHub + relay)
+    update_store: UpdateStore,
+    pub update_checking: bool,
+    pub update_candidate: Option<VerifiedRustUpdate>,
+    pub update_download: Option<UpdateDownloadProgress>,
+    pub update_status: String,
+    pub update_relay_status: Option<String>,
+    pub update_last_check: Option<String>,
+    pub update_install_pending: bool,
+    last_update_poll_instant: Instant,
+    update_cancel: Arc<AtomicBool>,
+
     // Modal state
     pub show_rules_modal: bool,
     pub should_quit: bool,
 
     // Platform integrations
+    waker: MainWindowWaker,
+    _heartbeat: HiddenWindowHeartbeat,
     hotkey_handle: HotkeyHandle,
     hotkey_capturing: Arc<AtomicBool>,
     tray: Option<TrayController>,
+    native_overlay: Option<NativeProgressOverlay>,
     pub logo_texture: Option<egui::TextureHandle>,
 
     // Async events back to UI
-    event_tx: mpsc::Sender<WorkerEvent>,
+    event_tx: EventSender,
     event_rx: mpsc::Receiver<WorkerEvent>,
 }
 
@@ -195,14 +241,49 @@ impl ShanchuanApp {
         let _ = history_store.save(&history);
         let logs = log_store.load().unwrap_or_default();
 
-        let hotkey_handle = apply_shortcuts(&settings.shortcuts, lang);
-        let tray = TrayController::new(lang);
-        let (event_tx, event_rx) = mpsc::channel();
+        let waker = new_main_window_waker(cc.egui_ctx.clone());
+        waker.bind_current_thread_window();
+        let heartbeat = HiddenWindowHeartbeat::start(waker.clone());
+        let hotkey_handle = apply_shortcuts(&settings.shortcuts, lang, waker.clone());
+        let tray = TrayController::new(lang, waker.clone());
+        let native_overlay = NativeProgressOverlay::new(waker.clone());
+        let (raw_tx, event_rx) = mpsc::channel();
+        let event_tx = EventSender {
+            tx: raw_tx,
+            waker: waker.clone(),
+        };
 
         let draft = settings.clone();
         let port_input = draft.port.to_string();
         let interval_input = draft.receive_interval_seconds.to_string();
         let ttl_input = draft.ttl_days.to_string();
+
+        let update_store = UpdateStore::new(&data_root);
+        let update_cancel = Arc::new(AtomicBool::new(false));
+        let update_state = update_store.load_state();
+        let update_last_check = update_state
+            .last_checked_at
+            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string());
+        let update_candidate = UpdateManifestVerifier::default_embedded(lang)
+            .ok()
+            .and_then(|v| {
+                update_store
+                    .load_verified_candidate(env!("CARGO_PKG_VERSION"), &v, &update_cancel, lang)
+                    .ok()
+                    .flatten()
+            });
+        let update_status = if let Some(cand) = &update_candidate {
+            tr_fmt(lang, "update.status_ready", &[&cand.manifest.version])
+        } else if settings.network_mode == NetworkMode::Unconfigured {
+            tr(lang, "update.status_unconfigured")
+        } else {
+            tr(lang, "update.status_idle")
+        };
+        let update_relay_status = if settings.network_mode == NetworkMode::Internal {
+            Some(tr(lang, "update.relay_readonly"))
+        } else {
+            None
+        };
 
         Self {
             data_root,
@@ -210,7 +291,7 @@ impl ShanchuanApp {
             history_store,
             log_store,
             credential_store,
-            _instance_guard: instance_guard,
+            instance_guard: Some(instance_guard),
             page: NavPage::History,
             settings,
             draft,
@@ -233,7 +314,8 @@ impl ShanchuanApp {
             active_token: None,
             active_cancel: Arc::new(AtomicBool::new(false)),
             progress: TransferProgressSnapshot::default(),
-            progress_terminal_at: None,
+            overlay_controller: ProgressOverlayController::new(),
+            overlay_model: OverlayCardModel::default(),
             testing_connection: false,
             connection_test_result: None,
             receive_checking: false,
@@ -242,11 +324,25 @@ impl ShanchuanApp {
             last_receive_time: None,
             last_receive_summary: None,
             last_poll_instant: Instant::now() - Duration::from_secs(3600),
+            update_store,
+            update_checking: false,
+            update_candidate,
+            update_download: None,
+            update_status,
+            update_relay_status,
+            update_last_check,
+            update_install_pending: false,
+            // Trigger first background check 5 seconds after startup (300s interval -> -295s)
+            last_update_poll_instant: Instant::now() - Duration::from_secs(295),
+            update_cancel,
             show_rules_modal: false,
             should_quit: false,
+            waker,
+            _heartbeat: heartbeat,
             hotkey_handle,
             hotkey_capturing: Arc::new(AtomicBool::new(false)),
             tray,
+            native_overlay,
             logo_texture,
             event_tx,
             event_rx,
@@ -259,6 +355,53 @@ impl ShanchuanApp {
 
     pub fn shortcut_status(&self) -> &str {
         &self.hotkey_handle.status
+    }
+
+    pub fn has_native_overlay(&self) -> bool {
+        self.native_overlay.is_some()
+    }
+
+    pub fn preview_progress_card(&mut self) {
+        self.overlay_controller.start_preview(
+            &self.progress,
+            self.settings.network_mode,
+            Instant::now(),
+        );
+        self.waker.wake();
+    }
+
+    pub fn show_progress_card(&mut self) {
+        self.overlay_controller
+            .show_current(&self.progress, Instant::now());
+        self.waker.wake();
+    }
+
+    pub fn handle_overlay_action(&mut self, action: OverlayAction) {
+        let now = Instant::now();
+        match action {
+            OverlayAction::Dismiss {
+                task_id,
+                is_preview,
+            } => {
+                self.overlay_controller
+                    .dismiss(task_id, is_preview, &self.progress, now);
+            }
+            OverlayAction::Cancel {
+                task_id,
+                is_preview,
+            } => {
+                if is_preview {
+                    self.overlay_controller
+                        .dismiss(task_id, true, &self.progress, now);
+                } else if self.progress.id == task_id && self.progress.phase.is_active() {
+                    if self.progress.direction == TransferDirection::Download {
+                        self.cancel_active_receive();
+                    } else {
+                        self.cancel_all_transfers();
+                    }
+                }
+            }
+        }
     }
 
     /// Immediately switches interface language and persists only the language preference,
@@ -363,12 +506,20 @@ impl ShanchuanApp {
 
         let mode_changed = self.draft.network_mode != self.settings.network_mode;
         self.settings = self.draft.clone();
-        if mode_changed && self.settings.network_mode != NetworkMode::Internal {
-            self.receive_cancel.store(true, Ordering::Relaxed);
+        if mode_changed {
+            if self.settings.network_mode != NetworkMode::Internal {
+                self.receive_cancel.store(true, Ordering::Relaxed);
+            }
+            self.update_relay_status = if self.settings.network_mode == NetworkMode::Internal {
+                Some(tr(lang, "update.relay_readonly"))
+            } else {
+                None
+            };
+            self.last_update_poll_instant = Instant::now() - Duration::from_secs(295);
         }
 
         if shortcuts_changed {
-            self.hotkey_handle = apply_shortcuts(&self.settings.shortcuts, lang);
+            self.hotkey_handle = apply_shortcuts(&self.settings.shortcuts, lang, self.waker.clone());
         }
         if startup_changed {
             let _ = set_start_with_windows(self.settings.start_with_windows);
@@ -481,7 +632,6 @@ impl ShanchuanApp {
         self.active_cancel = Arc::clone(&cancel);
 
         self.update_history_status(task.entry.id, "sending");
-        self.progress_terminal_at = None;
         self.progress = TransferProgressSnapshot {
             id: Some(token),
             direction: TransferDirection::Upload,
@@ -630,12 +780,220 @@ impl ShanchuanApp {
         );
     }
 
+    pub fn is_business_busy(&self) -> bool {
+        self.active_token.is_some() || !self.queue.is_empty() || self.receive_checking
+    }
+
+    pub fn trigger_update_check(&mut self, manual: bool) {
+        if self.update_checking || self.update_install_pending {
+            return;
+        }
+        let lang = self.lang();
+        let mode = self.settings.network_mode;
+        if mode == NetworkMode::Unconfigured {
+            self.update_status = tr(lang, "update.status_unconfigured");
+            return;
+        }
+        if !manual && self.is_business_busy() {
+            return;
+        }
+        let Ok(verifier) = UpdateManifestVerifier::default_embedded(lang) else {
+            self.update_status = tr(lang, "err.update_invalid_public_key");
+            return;
+        };
+
+        self.update_checking = true;
+        self.update_download = None;
+        self.update_status = tr(lang, "update.status_checking");
+        self.last_update_poll_instant = Instant::now();
+
+        let store = self.update_store.clone();
+        let settings = self.settings.clone();
+        let password = self.password.clone();
+        let relay_token = self.relay_token.clone();
+        let existing_candidate = self.update_candidate.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Arc::clone(&cancel);
+        let tx = self.event_tx.clone();
+        let current_version = env!("CARGO_PKG_VERSION").to_string();
+
+        thread::spawn(move || {
+            let tx_prog = tx.clone();
+            match mode {
+                NetworkMode::Internal => {
+                    let res = receive_internal_update(
+                        &store,
+                        &verifier,
+                        &current_version,
+                        &settings,
+                        &password,
+                        &cancel,
+                        lang,
+                        move |p| {
+                            let _ = tx_prog.send(WorkerEvent::UpdateProgress(p));
+                        },
+                    );
+                    match res {
+                        Ok(found) => {
+                            let _ = tx.send(WorkerEvent::UpdateCheckDone {
+                                manual,
+                                mode,
+                                candidate: found.or(existing_candidate).map(Box::new),
+                                relayed_version: None,
+                                relay_error: None,
+                                check_error: None,
+                            });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(WorkerEvent::UpdateCheckDone {
+                                manual,
+                                mode,
+                                candidate: existing_candidate.map(Box::new),
+                                relayed_version: None,
+                                relay_error: None,
+                                check_error: Some(err),
+                            });
+                        }
+                    }
+                }
+                NetworkMode::External => {
+                    let mut candidate = existing_candidate;
+                    let mut check_error = None;
+                    let state = store.load_state();
+                    if manual || state.is_external_check_due(Local::now(), Utc::now()) {
+                        match check_external_github_update(
+                            &store,
+                            &verifier,
+                            &current_version,
+                            &settings,
+                            &cancel,
+                            lang,
+                            move |p| {
+                                let _ = tx_prog.send(WorkerEvent::UpdateProgress(p));
+                            },
+                        ) {
+                            Ok(Some(found)) => candidate = Some(found),
+                            Ok(None) => {}
+                            Err(err) => check_error = Some(err),
+                        }
+                    }
+
+                    let mut relayed_version = None;
+                    let mut relay_error = None;
+                    if let Some(ref verified) = candidate {
+                        match relay_update_to_ftp(
+                            &store,
+                            verified,
+                            &verifier,
+                            &settings,
+                            &password,
+                            &relay_token,
+                            &cancel,
+                            lang,
+                        ) {
+                            Ok(_) => relayed_version = Some(verified.manifest.version.clone()),
+                            Err(err) => relay_error = Some(err),
+                        }
+                    }
+
+                    let _ = tx.send(WorkerEvent::UpdateCheckDone {
+                        manual,
+                        mode,
+                        candidate: candidate.map(Box::new),
+                        relayed_version,
+                        relay_error,
+                        check_error,
+                    });
+                }
+                NetworkMode::Unconfigured => {}
+            }
+        });
+    }
+
+    pub fn request_install_update(&mut self, ctx: &egui::Context) {
+        if self.update_candidate.is_none() || self.update_checking || self.update_install_pending {
+            return;
+        }
+        let lang = self.lang();
+        self.update_install_pending = true;
+        if self.is_business_busy() {
+            self.update_status = tr(lang, "update.status_waiting_idle");
+        } else {
+            self.perform_verified_update_and_restart(ctx);
+        }
+    }
+
+    fn perform_verified_update_and_restart(&mut self, ctx: &egui::Context) {
+        let lang = self.lang();
+        let Some(candidate) = self.update_candidate.clone() else {
+            self.update_install_pending = false;
+            return;
+        };
+        let Ok(verifier) = UpdateManifestVerifier::default_embedded(lang) else {
+            self.update_install_pending = false;
+            self.update_status = tr(lang, "err.update_invalid_public_key");
+            return;
+        };
+        let current_exe = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(_) => {
+                self.update_install_pending = false;
+                self.update_status = tr(lang, "err.update_apply_failed");
+                return;
+            }
+        };
+
+        self.update_status = tr(lang, "update.status_applying");
+        self.push_log(
+            TransferLogLevel::Info,
+            tr_fmt(lang, "log.update_applying", &[&candidate.manifest.version]),
+        );
+
+        match apply_verified_update_to_exe(
+            &candidate.cache_dir,
+            &current_exe,
+            env!("CARGO_PKG_VERSION"),
+            &verifier,
+            lang,
+        ) {
+            Ok(_old_backup) => {
+                // Release single-instance mutex and native overlay before launching updated binary.
+                self.native_overlay = None;
+                let _ = self.instance_guard.take();
+                match std::process::Command::new(&current_exe).spawn() {
+                    Ok(_) => {
+                        self.should_quit = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        std::process::exit(0);
+                    }
+                    Err(err) => {
+                        self.update_install_pending = false;
+                        let msg = tr_fmt(lang, "err.update_swap_failed", &[&err.to_string()]);
+                        self.update_status = tr_fmt(lang, "update.status_failed", &[&msg]);
+                        self.push_log(
+                            TransferLogLevel::Error,
+                            tr_fmt(lang, "log.update_failed", &[&msg]),
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                self.update_install_pending = false;
+                self.update_status = tr_fmt(lang, "update.status_failed", &[&err]);
+                self.push_log(
+                    TransferLogLevel::Error,
+                    tr_fmt(lang, "log.update_failed", &[&err]),
+                );
+            }
+        }
+    }
+
     pub fn trigger_receive_check(&mut self) {
         if self.receive_checking || self.settings.network_mode != NetworkMode::Internal {
             return;
         }
         let lang = self.lang();
-        if self.settings.validate_for_transfer(lang).is_some() || self.password.is_empty() {
+        if self.settings.validate_for_direct_ftp(lang).is_some() || self.password.is_empty() {
             return;
         }
         let token = Uuid::new_v4();
@@ -722,12 +1080,16 @@ impl ShanchuanApp {
     }
 
     pub fn poll_background_events(&mut self, ctx: &egui::Context) {
+        self.waker.bind_current_thread_window();
+
         // 1. Drain tray commands
         let mut show_window = false;
+        let mut show_progress = false;
         if let Some(tray) = self.tray.as_ref() {
             while let Ok(cmd) = tray.commands.try_recv() {
                 match cmd {
                     TrayCommand::ShowWindow => show_window = true,
+                    TrayCommand::ShowProgressCard => show_progress = true,
                     TrayCommand::Quit => {
                         self.should_quit = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -739,6 +1101,20 @@ impl ShanchuanApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if show_progress {
+            self.show_progress_card();
+        }
+
+        // 1b. Drain desktop progress notification actions (Close × / Cancel)
+        let mut overlay_actions = Vec::new();
+        if let Some(overlay) = self.native_overlay.as_ref() {
+            while let Ok(action) = overlay.actions.try_recv() {
+                overlay_actions.push(action);
+            }
+        }
+        for action in overlay_actions {
+            self.handle_overlay_action(action);
         }
 
         // 2. Drain global hotkey events
@@ -863,7 +1239,6 @@ impl ShanchuanApp {
                         if cancelled {
                             self.progress.phase = TransferPhase::Cancelled;
                             self.progress.detail = tr(lang, "phase.cancelled");
-                            self.progress_terminal_at = Some(Instant::now());
                             self.update_history_status(entry_id, "cancelled");
                             self.push_log(
                                 TransferLogLevel::Cancelled,
@@ -876,7 +1251,6 @@ impl ShanchuanApp {
                                     self.progress.fraction = Some(1.0);
                                     self.progress.uploaded_bytes = self.progress.total_bytes;
                                     self.progress.detail = tr(lang, "phase.completed");
-                                    self.progress_terminal_at = Some(Instant::now());
                                     self.update_history_status(entry_id, "sent");
                                     let done_key = if route == TransferRoute::Relay {
                                         "log.upload_done_relay"
@@ -891,7 +1265,6 @@ impl ShanchuanApp {
                                 Err(err) => {
                                     self.progress.phase = TransferPhase::Failed;
                                     self.progress.detail = err.clone();
-                                    self.progress_terminal_at = None;
                                     self.update_history_status(entry_id, "failed");
                                     self.push_log(
                                         TransferLogLevel::Error,
@@ -929,7 +1302,6 @@ impl ShanchuanApp {
                             remaining_controls,
                             ..
                         } => {
-                            self.progress_terminal_at = None;
                             self.progress = TransferProgressSnapshot {
                                 id: Some(token),
                                 direction: TransferDirection::Download,
@@ -952,7 +1324,6 @@ impl ShanchuanApp {
                             remaining_controls,
                             ..
                         } => {
-                            self.progress_terminal_at = None;
                             let detail = if total_bytes.is_some() {
                                 tr_fmt(lang, "progress.downloading_item", &[&current_item])
                             } else {
@@ -983,7 +1354,6 @@ impl ShanchuanApp {
                             remaining_controls,
                             ..
                         } => {
-                            self.progress_terminal_at = None;
                             self.progress = TransferProgressSnapshot {
                                 id: Some(token),
                                 direction: TransferDirection::Download,
@@ -1007,7 +1377,6 @@ impl ShanchuanApp {
                             remaining_controls,
                             ..
                         } => {
-                            self.progress_terminal_at = None;
                             let fraction = if total_bytes > 0 {
                                 Some((extracted_bytes as f64 / total_bytes as f64).clamp(0.0, 0.999))
                             } else if total_files > 0 {
@@ -1059,7 +1428,6 @@ impl ShanchuanApp {
                                 }
                                 self.progress.queued_count = 0;
                                 self.progress.detail = tr(lang, "receive.completed_detail");
-                                self.progress_terminal_at = Some(Instant::now());
                             }
                         }
                         ReceiveProgressEvent::ItemFailed {
@@ -1078,7 +1446,6 @@ impl ShanchuanApp {
                                 self.progress.direction = TransferDirection::Download;
                                 self.progress.phase = TransferPhase::Failed;
                                 self.progress.detail = failure.reason;
-                                self.progress_terminal_at = None;
                             }
                         }
                     }
@@ -1101,7 +1468,6 @@ impl ShanchuanApp {
                         {
                             self.progress.phase = TransferPhase::Cancelled;
                             self.progress.detail = tr(lang, "receive.cancelled_detail");
-                            self.progress_terminal_at = Some(Instant::now());
                         }
                         self.push_log(
                             TransferLogLevel::Cancelled,
@@ -1140,9 +1506,88 @@ impl ShanchuanApp {
                                 {
                                     self.progress.phase = TransferPhase::Failed;
                                     self.progress.detail = err;
-                                    self.progress_terminal_at = None;
                                 }
                             }
+                        }
+                    }
+                }
+                WorkerEvent::UpdateProgress(progress) => {
+                    self.update_status = if progress.is_verifying {
+                        tr(lang, "update.status_verifying")
+                    } else {
+                        tr_fmt(
+                            lang,
+                            "update.status_downloading",
+                            &[
+                                &progress.version,
+                                &format_bytes(progress.downloaded_bytes),
+                                &format_bytes(progress.total_bytes),
+                            ],
+                        )
+                    };
+                    self.update_download = Some(progress);
+                }
+                WorkerEvent::UpdateCheckDone {
+                    manual,
+                    mode,
+                    candidate,
+                    relayed_version,
+                    relay_error,
+                    check_error,
+                } => {
+                    self.update_checking = false;
+                    self.update_download = None;
+                    self.update_last_check = Some(Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+
+                    let prev_ver = self
+                        .update_candidate
+                        .as_ref()
+                        .map(|c| c.manifest.version.clone());
+                    let candidate = candidate.map(|b| *b);
+                    self.update_candidate = candidate.clone();
+
+                    if let Some(ref cand) = candidate {
+                        if prev_ver.as_deref() != Some(cand.manifest.version.as_str()) {
+                            self.push_log(
+                                TransferLogLevel::Success,
+                                tr_fmt(lang, "log.update_found", &[&cand.manifest.version]),
+                            );
+                        }
+                    }
+
+                    if let Some(err) = check_error {
+                        self.update_status = tr_fmt(lang, "update.status_failed", &[&err]);
+                        if manual {
+                            self.push_log(
+                                TransferLogLevel::Warning,
+                                tr_fmt(lang, "log.update_failed", &[&err]),
+                            );
+                        }
+                    } else if let Some(ref cand) = candidate {
+                        self.update_status =
+                            tr_fmt(lang, "update.status_ready", &[&cand.manifest.version]);
+                    } else if mode == NetworkMode::Internal {
+                        self.update_status = tr(lang, "update.status_no_internal");
+                    } else {
+                        self.update_status = tr(lang, "update.status_up_to_date");
+                    }
+
+                    if mode == NetworkMode::Internal {
+                        self.update_relay_status = Some(tr(lang, "update.relay_readonly"));
+                    } else if let Some(err) = relay_error {
+                        let msg = tr_fmt(lang, "update.relay_failed", &[&err]);
+                        self.update_relay_status = Some(msg.clone());
+                        if manual {
+                            self.push_log(TransferLogLevel::Warning, msg);
+                        }
+                    } else if let Some(ver) = relayed_version {
+                        self.update_relay_status =
+                            Some(tr_fmt(lang, "update.relay_relayed", &[&ver]));
+                        if prev_ver.as_deref() != Some(ver.as_str()) {
+                            self.push_log(
+                                TransferLogLevel::Info,
+                                tr_fmt(lang, "log.update_relayed", &[&ver]),
+                            );
                         }
                     }
                 }
@@ -1157,25 +1602,66 @@ impl ShanchuanApp {
             }
         }
 
-        // 4. Auto-hide completed/cancelled floating progress card after 3.5 seconds
-        if let Some(finished_at) = self.progress_terminal_at {
-            if matches!(
-                self.progress.phase,
-                TransferPhase::Completed | TransferPhase::Cancelled
-            ) && finished_at.elapsed() >= Duration::from_millis(3500)
-            {
-                self.progress.phase = TransferPhase::Idle;
-                self.progress_terminal_at = None;
-            }
-        }
-
-        // 5. Periodic internal polling
-        if self.settings.network_mode == NetworkMode::Internal && !self.receive_checking {
+        // 4. Periodic internal polling
+        if self.settings.network_mode == NetworkMode::Internal
+            && !self.receive_checking
+            && !self.update_install_pending
+        {
             let interval = Duration::from_secs(u64::from(self.settings.receive_interval_seconds.max(2)));
             if self.last_poll_instant.elapsed() >= interval {
                 self.trigger_receive_check();
             }
         }
+
+        // 5. Execute user-approved update as soon as active business transfers/receives become idle
+        if self.update_install_pending && !self.is_business_busy() && !self.update_checking {
+            self.perform_verified_update_and_restart(ctx);
+        }
+
+        // 6. Periodic background signed update checks (Internal: FTP read-only every 5m; External: daily 01:00 + relay)
+        if !self.update_checking
+            && !self.update_install_pending
+            && !self.is_business_busy()
+            && self.settings.network_mode != NetworkMode::Unconfigured
+            && self.last_update_poll_instant.elapsed() >= Duration::from_secs(300)
+        {
+            let state = self.update_store.load_state();
+            let backoff_ok = state
+                .next_check_attempt_utc
+                .is_none_or(|next| Utc::now() >= next);
+            if backoff_ok {
+                let due = match self.settings.network_mode {
+                    NetworkMode::Internal => true,
+                    NetworkMode::External => {
+                        state.is_external_check_due(Local::now(), Utc::now())
+                            || self.update_candidate.is_some()
+                    }
+                    NetworkMode::Unconfigured => false,
+                };
+                if due {
+                    self.trigger_update_check(false);
+                } else {
+                    self.last_update_poll_instant = Instant::now();
+                }
+            } else {
+                self.last_update_poll_instant = Instant::now();
+            }
+        }
+
+        // 7. Synchronize desktop-level floating progress notification card (Win32 native or fallback)
+        let dark_mode = ctx.style().visuals.dark_mode;
+        let model = self.overlay_controller.build_model(
+            &self.progress,
+            self.settings.show_transfer_progress,
+            self.privacy_mode,
+            dark_mode,
+            self.lang(),
+            Instant::now(),
+        );
+        if let Some(native) = self.native_overlay.as_mut() {
+            native.update(&model);
+        }
+        self.overlay_model = model;
     }
 }
 

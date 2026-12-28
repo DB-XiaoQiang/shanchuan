@@ -75,6 +75,9 @@ def create_manifest(directory, version, notes, private_key, public_key):
         ('macos', 'arm64', 'dmg', 'Shanchuan-macos-arm64.dmg'),
         ('macos', 'arm64', 'appcast', 'appcast.xml'),
     ]
+    rust_zip = directory / 'Shanchuan-rust-win-x64.zip'
+    if rust_zip.exists() and not rust_zip.is_symlink():
+        files.append(('windows', 'x64', 'rust-zip', 'Shanchuan-rust-win-x64.zip'))
     check_feed(directory, version)
     check_appcast(directory, version)
     assets = []

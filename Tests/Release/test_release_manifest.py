@@ -109,6 +109,16 @@ class ReleaseManifestTests(unittest.TestCase):
         manifest=json.loads((fixture/'manifest.json').read_bytes())
         self.assertEqual(manifest['assets'][0]['sha256'],release.sha256(fixture/'payload.bin'))
 
+    def test_optional_rust_zip_included_when_present(self):
+        rust_zip = self.directory/'Shanchuan-rust-win-x64.zip'
+        rust_zip.write_bytes(b'Synthetic Shanchuan-rust-win-x64.zip')
+        self.assertEqual(8, self.generate())
+        payload = json.loads((self.directory/'update-manifest.json').read_bytes())
+        rust_assets = [a for a in payload['assets'] if a['kind'] == 'rust-zip']
+        self.assertEqual(1, len(rust_assets))
+        self.assertEqual('Shanchuan-rust-win-x64.zip', rust_assets[0]['name'])
+        self.assertEqual(release.sha256(rust_zip), rust_assets[0]['sha256'])
+
 
 @unittest.skipUnless(sys.platform=='darwin', 'CryptoKit 验签在 macOS CI 执行')
 class SparkleEmbeddedKeyTests(unittest.TestCase):

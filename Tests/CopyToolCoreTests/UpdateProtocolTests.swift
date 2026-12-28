@@ -110,4 +110,23 @@ final class UpdateProtocolTests: XCTestCase {
         try Data("{\"Assets\":[]}".utf8).write(to: root.appendingPathComponent("releases.win-x64.json"))
         XCTAssertThrowsError(try UpdateVerifier.verifyWindowsFeed(release, directory: root))
     }
+
+    func testSignedManifestAcceptsWindowsRustZipAsset() throws {
+        let rustZip = Data("MZ-rust-zip-payload".utf8)
+        var object = manifest()
+        var assets = object["assets"] as! [[String: Any]]
+        assets.append([
+            "platform": "windows",
+            "arch": "x64",
+            "kind": "rust-zip",
+            "name": "Shanchuan-rust-win-x64.zip",
+            "size": rustZip.count,
+            "sha256": UpdateVerifier.sha256(rustZip)
+        ])
+        object["assets"] = assets
+        let verified = try signed(object)
+        let rustAsset = verified.manifest.asset(platform: "windows", arch: "x64", kind: "rust-zip")
+        XCTAssertEqual(rustAsset?.name, "Shanchuan-rust-win-x64.zip")
+        XCTAssertEqual(rustAsset?.sha256, UpdateVerifier.sha256(rustZip))
+    }
 }

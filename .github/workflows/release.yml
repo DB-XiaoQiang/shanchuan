@@ -120,8 +120,31 @@ jobs:
             windows/dist/Shanchuan-win-x64.zip
             windows/dist/releases/*
           if-no-files-found: error
+  windows-rust:
+    needs: version
+    if: needs.version.outputs.published != 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: windows-rust -> target
+      - name: 运行 Rust 测试并打包便携更新包
+        shell: pwsh
+        run: ./windows-rust/scripts/publish.ps1 -Target x86_64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-rust
+          path: |
+            windows-rust/dist/Shanchuan-rust-win-x64.zip
+          if-no-files-found: error
   release:
-    needs: [version, macos, windows]
+    needs: [version, macos, windows, windows-rust]
     if: needs.version.outputs.published != 'true'
     runs-on: ubuntu-latest
     permissions:

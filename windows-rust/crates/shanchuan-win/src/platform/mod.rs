@@ -1,10 +1,15 @@
 use std::sync::mpsc::Receiver;
 
+use eframe::egui;
 use shanchuan_core::i18n::Language;
 use shanchuan_core::models::ShortcutOptions;
 
 #[cfg(windows)]
+mod overlay_windows;
+#[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use overlay_windows::NativeProgressOverlay;
 #[cfg(windows)]
 pub use windows::*;
 
@@ -31,6 +36,7 @@ pub enum HotkeyEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     ShowWindow,
+    ShowProgressCard,
     Quit,
 }
 
@@ -59,6 +65,15 @@ pub trait CredentialStoreBackend: Send + Sync {
     fn delete_relay_token(&self, lang: Language) -> Result<(), String>;
 }
 
-pub fn apply_shortcuts(options: &ShortcutOptions, lang: Language) -> HotkeyHandle {
-    register_hotkeys_impl(options, lang)
+pub fn apply_shortcuts(
+    options: &ShortcutOptions,
+    lang: Language,
+    waker: MainWindowWaker,
+) -> HotkeyHandle {
+    register_hotkeys_impl(options, lang, waker)
+}
+
+#[allow(dead_code)]
+pub fn new_main_window_waker(ctx: egui::Context) -> MainWindowWaker {
+    MainWindowWaker::new(ctx)
 }

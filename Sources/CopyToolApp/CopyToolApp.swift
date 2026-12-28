@@ -43,6 +43,11 @@ struct CopyToolApp: App {
                         return .init(host: model.preferences.host, port: model.preferences.port,
                             username: model.preferences.username, password: model.password, directory: model.preferences.directory)
                     }
+                    updates.relayConfig = {
+                        guard model.allowsBusinessTransfers, model.preferences.validationError == nil else { return nil }
+                        return (model.preferences.transportMode, RelaySettings(endpoint: model.preferences.relayEndpoint,
+                            token: model.relayToken, directory: model.preferences.directory))
+                    }
                     updates.install = { runtimeProfile.updatesEnabled && updater.install(version: $0) }
                     updates.writeLocalizedLog = { source, error in model.logLocalized(source, level: error ? .warning : .info) }
                     updater.isTransferActive = { model.transferSnapshot.isActive || model.queued > 0 || updates.isRelaying }

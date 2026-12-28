@@ -1,7 +1,10 @@
 use std::sync::mpsc;
 
+use eframe::egui;
 use shanchuan_core::i18n::{tr, Language};
 use shanchuan_core::models::ShortcutOptions;
+
+use crate::overlay::{OverlayAction, OverlayCardModel};
 
 use super::{ClipboardContent, CredentialStoreBackend, HotkeyHandle, TrayCommand};
 
@@ -11,6 +14,43 @@ impl SingleInstanceGuard {
     pub fn acquire() -> Option<Self> {
         Some(Self)
     }
+}
+
+#[derive(Clone)]
+pub struct MainWindowWaker {
+    ctx: egui::Context,
+}
+
+impl MainWindowWaker {
+    pub fn new(ctx: egui::Context) -> Self {
+        Self { ctx }
+    }
+
+    pub fn bind_current_thread_window(&self) {}
+
+    pub fn wake(&self) {
+        self.ctx.request_repaint();
+    }
+}
+
+pub struct HiddenWindowHeartbeat;
+
+impl HiddenWindowHeartbeat {
+    pub fn start(_waker: MainWindowWaker) -> Self {
+        Self
+    }
+}
+
+pub struct NativeProgressOverlay {
+    pub actions: mpsc::Receiver<OverlayAction>,
+}
+
+impl NativeProgressOverlay {
+    pub fn new(_waker: MainWindowWaker) -> Option<Self> {
+        None
+    }
+
+    pub fn update(&mut self, _model: &OverlayCardModel) {}
 }
 
 pub struct SystemCredentialStore;
@@ -71,7 +111,11 @@ pub fn send_native_copy() {}
 
 pub fn send_native_paste() {}
 
-pub fn register_hotkeys_impl(_options: &ShortcutOptions, lang: Language) -> HotkeyHandle {
+pub fn register_hotkeys_impl(
+    _options: &ShortcutOptions,
+    lang: Language,
+    _waker: MainWindowWaker,
+) -> HotkeyHandle {
     let (_tx, rx) = mpsc::channel();
     HotkeyHandle::new(rx, tr(lang, "log.hotkey_unsupported"), Box::new(()))
 }
@@ -81,7 +125,7 @@ pub struct TrayController {
 }
 
 impl TrayController {
-    pub fn new(_lang: Language) -> Option<Self> {
+    pub fn new(_lang: Language, _waker: MainWindowWaker) -> Option<Self> {
         let (_tx, rx) = mpsc::channel();
         Some(Self { commands: rx })
     }

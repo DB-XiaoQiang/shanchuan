@@ -368,6 +368,28 @@ impl FtpClient {
         local_path: &Path,
         cancel: &AtomicBool,
         lang: Language,
+        on_progress: F,
+    ) -> Result<u64, String>
+    where
+        F: FnMut(u64),
+    {
+        self.download_file_bounded(
+            remote_path,
+            local_path,
+            u64::MAX,
+            cancel,
+            lang,
+            on_progress,
+        )
+    }
+
+    pub fn download_file_bounded<F>(
+        &mut self,
+        remote_path: &str,
+        local_path: &Path,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+        lang: Language,
         mut on_progress: F,
     ) -> Result<u64, String>
     where
@@ -405,8 +427,12 @@ impl FtpClient {
             if n == 0 {
                 break;
             }
-            out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
             total = total.saturating_add(n as u64);
+            if total > max_bytes {
+                drop(data);
+                return Err(tr(lang, "err.update_size_exceeded"));
+            }
+            out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
             on_progress(total);
         }
         out.flush().map_err(|e| e.to_string())?;
