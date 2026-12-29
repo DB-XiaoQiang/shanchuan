@@ -18,6 +18,15 @@ on:
         description: 本机稳定签名 Mac DMG 的 SHA-256
         required: true
         type: string
+      runner:
+        description: macOS 运行器标签（arm64 拥堵时可切 macos-15-intel）
+        required: false
+        default: macos-15
+        type: choice
+        options:
+          - macos-15
+          - macos-15-intel
+          - macos-26
 permissions:
   contents: write
   actions: read
@@ -26,7 +35,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   prepare:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 30
     env:
       GH_TOKEN: ${{ github.token }}
