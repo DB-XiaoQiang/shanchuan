@@ -8,6 +8,7 @@
 - GUI 通过 macOS LaunchServices/桌面控制启动；不得直接运行 `.app/Contents/MacOS/`。
 - 独立实现不复用原品牌图标，不绕过原应用授权。
 - `swift build` 与 `swift test` 验证；完成后用 `scripts/package.sh` 打包。
+- Git 提交记录（commit message）使用中文编写。
 
 ## 版本管理
 
