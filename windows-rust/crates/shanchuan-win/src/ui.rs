@@ -312,12 +312,14 @@ impl ShanchuanApp {
                             tr_fmt(lang, "update.banner_new_version", &[&version])
                         };
                         ui.label(RichText::new(headline).strong());
-                        if !self.update_downloading && !notes_preview.is_empty() {
-                            ui.label(
-                                RichText::new(truncate_line(&notes_preview, 64))
-                                    .small()
-                                    .weak(),
-                            );
+                        if !self.update_downloading {
+                            if let Some(summary) = release_notes_banner_summary(&notes_preview) {
+                                ui.label(
+                                    RichText::new(truncate_line(&summary, 64))
+                                        .small()
+                                        .weak(),
+                                );
+                            }
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -416,7 +418,7 @@ impl ShanchuanApp {
                             .min_scrolled_height(96.0)
                             .max_height(130.0)
                             .show(ui, |ui| {
-                                ui.label(&notes);
+                                render_release_notes_markdown(ui, &notes);
                             });
                     });
 
@@ -1505,5 +1507,62 @@ fn truncate_line(text: &str, max_chars: usize) -> String {
     } else {
         let s: String = first.chars().take(max_chars).collect();
         format!("{s}…")
+    }
+}
+
+fn strip_inline_markdown(line: &str) -> String {
+    line.replace("**", "").replace('`', "").trim().to_string()
+}
+
+fn release_notes_banner_summary(raw: &str) -> Option<String> {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let first = lines
+        .iter()
+        .copied()
+        .find(|l| !l.starts_with('#'))
+        .or_else(|| lines.first().copied())?;
+    let trimmed = first
+        .trim_start_matches('#')
+        .trim()
+        .strip_prefix("- ")
+        .or_else(|| first.trim_start_matches('#').trim().strip_prefix("* "))
+        .unwrap_or_else(|| first.trim_start_matches('#').trim());
+    let cleaned = strip_inline_markdown(trimmed);
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn render_release_notes_markdown(ui: &mut egui::Ui, raw: &str) {
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') {
+            let heading = strip_inline_markdown(line.trim_start_matches('#').trim());
+            if !heading.is_empty() {
+                ui.label(RichText::new(heading).strong());
+            }
+        } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            let cleaned = strip_inline_markdown(item);
+            if !cleaned.is_empty() {
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new("•").weak());
+                    ui.label(cleaned);
+                });
+            }
+        } else {
+            let cleaned = strip_inline_markdown(line);
+            if !cleaned.is_empty() {
+                ui.label(RichText::new(cleaned).weak());
+            }
+        }
     }
 }

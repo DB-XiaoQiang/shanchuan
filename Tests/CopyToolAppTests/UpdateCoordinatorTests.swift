@@ -612,4 +612,164 @@ final class UpdateCoordinatorTests: XCTestCase {
         XCTAssertTrue(restored.shouldShowTopBanner, "后台下载完成后顶部提示条应提示更新并重启")
         XCTAssertEqual(installs, 0, "下载完成不得在未点击更新并重启时自动安装")
     }
+
+    @MainActor func testRealStreamingDownloadReportsIncrementalProgressAndEnforcesMaximum() async throws {
+        // Real 127.0.0.1 TCP HTTP server streaming 256 KB in 8 paced chunks so we test
+        // actual URLSessionDownloadDelegate didWriteData delivery (never stuck at 0%).
+        let chunkSize = 32 * 1024
+        let chunkCount = 8
+        let payload = Data((0..<(chunkSize * chunkCount)).map { UInt8($0 & 0xFF) })
+
+        let listenFD = socket(AF_INET, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listenFD, 0)
+        var reuse: Int32 = 1
+        setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: INADDR_LOOPBACK.bigEndian)
+        let bindRes = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        XCTAssertEqual(bindRes, 0)
+        XCTAssertEqual(listen(listenFD, 4), 0)
+        var bound = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(listenFD, $0, &boundLen)
+            }
+        }
+        let port = UInt16(bigEndian: bound.sin_port)
+        defer { shutdown(listenFD, SHUT_RDWR); close(listenFD) }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            for _ in 0..<2 {
+                var cAddr = sockaddr_in()
+                var cLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let cfd = withUnsafeMutablePointer(to: &cAddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        accept(listenFD, $0, &cLen)
+                    }
+                }
+                if cfd < 0 { break }
+                var nosig: Int32 = 1
+                setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
+                var reqBuf = [UInt8](repeating: 0, count: 2048)
+                _ = recv(cfd, &reqBuf, reqBuf.count, 0)
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n"
+                _ = header.utf8CString.withUnsafeBytes { raw in
+                    Darwin.send(cfd, raw.baseAddress, header.utf8.count, 0)
+                }
+                for i in 0..<chunkCount {
+                    let start = i * chunkSize
+                    let slice = payload[start..<(start + chunkSize)]
+                    let ok = slice.withUnsafeBytes { raw -> Bool in
+                        var sent = 0
+                        while sent < slice.count {
+                            let n = Darwin.send(cfd, raw.baseAddress!.advanced(by: sent), slice.count - sent, 0)
+                            if n <= 0 { return false }
+                            sent += n
+                        }
+                        return true
+                    }
+                    if !ok { break }
+                    usleep(65_000) // >50ms throttle so each chunk emits a real progress callback
+                }
+                close(cfd)
+            }
+        }
+
+        final class ProgressRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [Int64] = []
+            func append(_ value: Int64) { lock.withLock { values.append(value) } }
+            func snapshot() -> [Int64] { lock.withLock { values } }
+        }
+
+        let root = try temporaryRoot()
+        let url = URL(string: "http://127.0.0.1:\(port)/update.zip")!
+        let recorder = ProgressRecorder()
+
+        let destination = root.appendingPathComponent("streamed.download")
+        let (file, _) = try await StreamingUpdateDownload.download(
+            request: URLRequest(url: url),
+            configuration: .ephemeral,
+            destination: destination,
+            maximum: Int64(payload.count),
+            allowLoopbackHTTP: true,
+            progress: { bytes in
+                recorder.append(bytes)
+            }
+        )
+        XCTAssertEqual(try Data(contentsOf: file), payload)
+        let snapshots = recorder.snapshot()
+        let intermediates = snapshots.filter { $0 > 0 && $0 < Int64(payload.count) }
+        XCTAssertGreaterThanOrEqual(intermediates.count, 2, "真实流式下载必须持续回调中间进度，不能一直卡在 0%：\(snapshots)")
+        XCTAssertEqual(snapshots, snapshots.sorted(), "进度回调必须单调不减")
+        XCTAssertEqual(snapshots.last, Int64(payload.count))
+
+        // Exceeding maximum must cancel & reject immediately.
+        let tooSmallDest = root.appendingPathComponent("exceed.download")
+        do {
+            _ = try await StreamingUpdateDownload.download(
+                request: URLRequest(url: url),
+                configuration: .ephemeral,
+                destination: tooSmallDest,
+                maximum: Int64(chunkSize),
+                allowLoopbackHTTP: true
+            )
+            XCTFail("超过大小上限必须拒绝下载")
+        } catch {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: tooSmallDest.path))
+        }
+    }
+
+    @MainActor func testLocalSparkleFeedServerRewritesEnclosureAndServesVerifiedArchive() async throws {
+        let root = try temporaryRoot()
+        let zipPayload = Data("SYNTHETIC-VERIFIED-MACOS-ARCHIVE-0.3.0".utf8)
+        let appcast = """
+        <?xml version='1.0' encoding='utf-8'?>
+        <rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+          <channel>
+            <title>闪传更新</title>
+            <item>
+              <title>闪传 0.3.0</title>
+              <sparkle:version>38</sparkle:version>
+              <sparkle:shortVersionString>0.3.0</sparkle:shortVersionString>
+              <enclosure url="https://github.com/DB-XiaoQiang/shanchuan/releases/download/v0.3.0/Shanchuan-macos-arm64.zip" length="\(zipPayload.count)" type="application/octet-stream" sparkle:edSignature="TEST_ED_SIGNATURE_VALUE" />
+            </item>
+          </channel>
+        </rss>
+        """
+        try Data(appcast.utf8).write(to: root.appendingPathComponent("appcast.xml"))
+        try zipPayload.write(to: root.appendingPathComponent("Shanchuan-macos-arm64.zip"))
+
+        let server = try LocalSparkleFeedServer(cacheDirectory: root, expectedVersion: "0.3.0")
+        defer { server.stop() }
+        XCTAssertTrue(server.feedURL.hasPrefix("http://127.0.0.1:\(server.port)/\(server.token)/appcast.xml"))
+
+        let session = URLSession(configuration: .ephemeral)
+        let (feedData, feedResp) = try await session.data(from: URL(string: server.feedURL)!)
+        XCTAssertEqual((feedResp as? HTTPURLResponse)?.statusCode, 200)
+        let feedText = try XCTUnwrap(String(data: feedData, encoding: .utf8))
+        XCTAssertTrue(feedText.contains(server.archiveURL), "本地 appcast 必须将更新包地址改写为回环缓存地址")
+        XCTAssertTrue(feedText.contains("TEST_ED_SIGNATURE_VALUE"), "必须完整保留 Sparkle Ed25519 签名")
+        XCTAssertFalse(feedText.contains("github.com"), "不得再回退到 GitHub 重复下载")
+
+        let (archiveData, archiveResp) = try await session.data(from: URL(string: server.archiveURL)!)
+        XCTAssertEqual((archiveResp as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(archiveData, zipPayload)
+
+        let (_, wrongResp) = try await session.data(from: URL(string: "http://127.0.0.1:\(server.port)/wrong-token/appcast.xml")!)
+        XCTAssertEqual((wrongResp as? HTTPURLResponse)?.statusCode, 404)
+    }
+
+    @MainActor func testBannerSummaryStripsMarkdownHeadersAndFormatting() {
+        let notes = "# 闪传 v0.3.0\n\n- **自动更新体验全面升级**：支持 `后台下载` 与原地升级。\n"
+        XCTAssertEqual(ReleaseNotesFormatting.bannerSummary(notes), "自动更新体验全面升级：支持 后台下载 与原地升级。")
+    }
 }

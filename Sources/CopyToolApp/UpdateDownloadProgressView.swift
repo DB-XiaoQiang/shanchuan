@@ -201,9 +201,9 @@ struct UpdateAvailableBanner: View {
                         Text(L10n.format("发现新版本 %@", "v" + version))
                             .font(.callout).fontWeight(.medium)
                     }
-                    if let firstLine = updates.activeReleaseNotes.split(whereSeparator: \.isNewline).first,
-                       !firstLine.isEmpty, !updates.isDownloadingUpdate {
-                        Text(String(firstLine))
+                    if let summary = ReleaseNotesFormatting.bannerSummary(updates.activeReleaseNotes),
+                       !updates.isDownloadingUpdate {
+                        Text(summary)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -271,16 +271,20 @@ struct UpdateProgressSheet: View {
         let _ = appLanguage.language
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
-                Image(systemName: isReady ? "checkmark.circle.fill" : "arrow.down.circle.fill")
+                Image(systemName: updates.waitingForInstallation
+                      ? "gearshape.arrow.triangle.2.circlepath"
+                      : (isReady ? "checkmark.circle.fill" : "arrow.down.circle.fill"))
                     .font(.system(size: 26))
                     .foregroundStyle(isReady ? Color.green : Color.accentColor)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(
-                        isReady
-                            ? L10n.format("新版本 %@ 已就绪", "v" + version)
-                            : updates.isDownloadingUpdate
-                                ? L10n.format("正在下载新版本 %@", "v" + version)
-                                : L10n.format("发现新版本 %@", "v" + version)
+                        updates.waitingForInstallation
+                            ? L10n.format("正在安装新版本 %@", "v" + version)
+                            : isReady
+                                ? L10n.format("新版本 %@ 已就绪", "v" + version)
+                                : updates.isDownloadingUpdate
+                                    ? L10n.format("正在下载新版本 %@", "v" + version)
+                                    : L10n.format("发现新版本 %@", "v" + version)
                     )
                     .font(.headline)
                     Text("v\(updates.displayedVersion) → v\(version)")
@@ -295,10 +299,7 @@ struct UpdateProgressSheet: View {
                     .font(.subheadline)
                     .fontWeight(.medium)
                 ScrollView {
-                    Text(notesText)
-                        .font(.callout)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    ReleaseNotesMarkdownView(text: notesText)
                         .padding(10)
                 }
                 .frame(minHeight: 96, maxHeight: 160)
@@ -336,11 +337,22 @@ struct UpdateProgressSheet: View {
                     }
                 }
             } else if updates.waitingForInstallation {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text(L10n.text("已确认，等待当前传输完成后更新并重启…"))
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(
+                            updates.installationStatusText
+                                ?? (updates.businessIsBusy() || updates.isRelaying
+                                    ? L10n.text("已确认，等待当前传输完成后更新并重启…")
+                                    : L10n.text("正在准备安装新版本，即将重启…"))
+                        )
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                    }
+                    if let installProgress = updates.installationProgress {
+                        ProgressView(value: max(0, min(1, installProgress)))
+                            .progressViewStyle(.linear)
+                    }
                 }
             } else if isReady {
                 HStack(spacing: 8) {
@@ -370,6 +382,12 @@ struct UpdateProgressSheet: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("update-dialog-background")
+                } else if updates.waitingForInstallation {
+                    Spacer()
+                    Button(L10n.text("正在安装…")) {}
+                        .buttonStyle(.borderedProminent)
+                        .disabled(true)
+                        .accessibilityIdentifier("update-dialog-installing")
                 } else if isReady {
                     Button(L10n.text("稍后")) {
                         updates.isUpdateDialogPresented = false
@@ -410,5 +428,91 @@ struct UpdateProgressSheet: View {
         .padding(20)
         .frame(width: 440)
         .accessibilityIdentifier("update-progress-sheet")
+    }
+}
+
+enum ReleaseNotesFormatting {
+    static func bannerSummary(_ raw: String) -> String? {
+        let lines = raw.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return nil }
+        let preferred = lines.first { !$0.hasPrefix("#") } ?? lines[0]
+        var cleaned = preferred
+        while cleaned.hasPrefix("#") { cleaned.removeFirst() }
+        cleaned = cleaned.trimmingCharacters(in: .whitespaces)
+        if cleaned.hasPrefix("- ") || cleaned.hasPrefix("* ") {
+            cleaned = String(cleaned.dropFirst(2))
+        }
+        cleaned = cleaned.replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .trimmingCharacters(in: .whitespaces)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+}
+
+/// Renders Markdown headings, bullet lists, bold text, and inline code cleanly without raw `#`/`**` noise.
+struct ReleaseNotesMarkdownView: View {
+    let text: String
+
+    private struct LineBlock: Identifiable {
+        enum Kind { case heading, bullet, paragraph }
+        let id: Int
+        let kind: Kind
+        let content: String
+    }
+
+    private var blocks: [LineBlock] {
+        text.split(whereSeparator: \.isNewline).enumerated().compactMap { index, raw in
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { return nil }
+            if line.hasPrefix("#") {
+                let stripped = line.drop(while: { $0 == "#" || $0 == " " })
+                return LineBlock(id: index, kind: .heading, content: String(stripped))
+            }
+            if line.hasPrefix("- ") || line.hasPrefix("* ") {
+                return LineBlock(id: index, kind: .bullet, content: String(line.dropFirst(2)))
+            }
+            return LineBlock(id: index, kind: .paragraph, content: line)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(blocks) { block in
+                switch block.kind {
+                case .heading:
+                    inlineText(block.content)
+                        .font(.callout)
+                        .fontWeight(.semibold)
+                case .bullet:
+                    HStack(alignment: .top, spacing: 6) {
+                        Text("•")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        inlineText(block.content)
+                            .font(.callout)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                case .paragraph:
+                    inlineText(block.content)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func inlineText(_ markdown: String) -> Text {
+        if let attributed = try? AttributedString(
+            markdown: markdown,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attributed)
+        }
+        return Text(markdown)
     }
 }

@@ -312,6 +312,9 @@
 "正在取消" = "Cancelling";
 "正在取消…" = "Cancelling…";
 "正在安装更新，请稍后再发送" = "An update is being installed. Send again later.";
+"正在安装新版本 %@" = "Installing Version %@";
+"正在安装…" = "Installing…";
+"正在准备安装新版本，即将重启…" = "Preparing installation, restarting shortly…";
 "正在完成" = "Finishing";
 "正在完成投递" = "Finishing delivery";
 "正在完成投递…" = "Finishing delivery…";

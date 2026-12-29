@@ -48,9 +48,16 @@ struct CopyToolApp: App {
                         return (model.preferences.transportMode, RelaySettings(endpoint: model.preferences.relayEndpoint,
                             token: model.relayToken, directory: model.preferences.directory))
                     }
-                    updates.install = { runtimeProfile.updatesEnabled && updater.install(version: $0) }
+                    updates.install = {
+                        runtimeProfile.updatesEnabled && updater.install(
+                            version: $0,
+                            cachedDirectory: updates.candidateCacheDirectory,
+                            presenter: updates.makeInstallationPresenter()
+                        )
+                    }
                     updates.writeLocalizedLog = { source, error in model.logLocalized(source, level: error ? .warning : .info) }
                     updater.isTransferActive = { model.transferSnapshot.isActive || model.queued > 0 || updates.isRelaying }
+                    updater.prepareForRelaunch = { updates.isUpdateDialogPresented = false }
                     updater.setInstallationCommitting = { model.updateInstallationIsCommitting = $0 }
                     updater.cycleFinished = { updates.installationCycleFinished(error: $0) }
                     updater.report = { model.log($0, level: .warning) }
@@ -117,6 +124,10 @@ struct UpdateCommands: Commands {
         )
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if model?.updateInstallationIsCommitting == true {
+            model?.flushSettings?()
+            return .terminateNow
+        }
         guard navigation?.prepareToLeaveCurrentPage() ?? true else {
             navigation?.showMainWindow?()
             sender.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)

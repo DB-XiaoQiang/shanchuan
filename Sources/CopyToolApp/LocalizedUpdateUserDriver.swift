@@ -189,9 +189,17 @@ import Sparkle
     }
     func showInstallingUpdate(withApplicationTerminated applicationTerminated: Bool, retryTerminatingApplication: @escaping () -> Void) {
         phase = .installing
+        let retry: (() -> Void)? = applicationTerminated ? nil : {
+            for window in NSApp.windows {
+                if let sheet = window.attachedSheet {
+                    window.endSheet(sheet, returnCode: .cancel)
+                }
+            }
+            retryTerminatingApplication()
+        }
         set(title: .sdk("Installing update…"), progress: nil, showsProgress: true,
             primary: applicationTerminated ? nil : .app("退出并安装"), allowsClose: false,
-            primaryAction: applicationTerminated ? nil : retryTerminatingApplication)
+            primaryAction: retry)
     }
     func showUpdateInstalledAndRelaunched(_ relaunched: Bool, acknowledgement: @escaping () -> Void) {
         revokeInstallationApproval()

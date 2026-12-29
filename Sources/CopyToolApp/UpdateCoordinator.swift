@@ -2,21 +2,237 @@ import AppKit
 import Combine
 import CopyToolCore
 
-final class BoundedUpdateDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-    let maximum: Int64
+/// Real `URLSessionDownloadDelegate` wrapper using `URLSession.downloadTask(with:)` because
+/// `URLSession.download(for:delegate:)` only forwards `URLSessionTaskDelegate` and never
+/// delivers `URLSessionDownloadDelegate.urlSession(_:downloadTask:didWriteData:...)`.
+final class StreamingUpdateDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let maximum: Int64
+    private let destination: URL
+    private let allowLoopbackHTTP: Bool
     private let progress: (@Sendable (Int64) -> Void)?
+    private let lock = NSLock()
     private var lastReport = -Double.infinity
-    init(maximum: Int64, progress: (@Sendable (Int64) -> Void)? = nil) {
-        self.maximum = maximum; self.progress = progress
+    private var exceededLimit = false
+    private var movedFile = false
+    private var finalSize: Int64 = 0
+    private var moveError: Error?
+    private var continuation: CheckedContinuation<(URL, URLResponse), Error>?
+    private weak var activeTask: URLSessionDownloadTask?
+    private var cancelledBeforeStart = false
+
+    private init(destination: URL, maximum: Int64, allowLoopbackHTTP: Bool, progress: (@Sendable (Int64) -> Void)?) {
+        self.destination = destination
+        self.maximum = maximum
+        self.allowLoopbackHTTP = allowLoopbackHTTP
+        self.progress = progress
     }
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
-                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        if totalBytesWritten > maximum || totalBytesExpectedToWrite > maximum { downloadTask.cancel(); return }
-        let now = ProcessInfo.processInfo.systemUptime
-        if totalBytesWritten == maximum || now - lastReport >= 0.1 {
-            lastReport = now; progress?(max(0, totalBytesWritten))
+
+    static func download(
+        request: URLRequest,
+        configuration: URLSessionConfiguration,
+        destination: URL,
+        maximum: Int64,
+        allowLoopbackHTTP: Bool = false,
+        progress: (@Sendable (Int64) -> Void)? = nil
+    ) async throws -> (URL, URLResponse) {
+        let delegate = StreamingUpdateDownload(
+            destination: destination,
+            maximum: maximum,
+            allowLoopbackHTTP: allowLoopbackHTTP,
+            progress: progress
+        )
+        let session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(session: session, request: request, continuation: continuation)
+            }
+        } onCancel: {
+            delegate.cancel()
         }
+    }
+
+    private func start(
+        session: URLSession,
+        request: URLRequest,
+        continuation: CheckedContinuation<(URL, URLResponse), Error>
+    ) {
+        lock.lock()
+        if cancelledBeforeStart || Task.isCancelled {
+            lock.unlock()
+            session.invalidateAndCancel()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        let task = session.downloadTask(with: request)
+        self.continuation = continuation
+        self.activeTask = task
+        lock.unlock()
+        task.resume()
+    }
+
+    private func cancel() {
+        lock.lock()
+        cancelledBeforeStart = true
+        let task = activeTask
+        lock.unlock()
+        task?.cancel()
+    }
+
+    private func isAllowedURL(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        if url.scheme == "https" { return true }
+        return allowLoopbackHTTP && url.scheme == "http" && url.host == "127.0.0.1"
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(isAllowedURL(request.url) ? request : nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        if totalBytesWritten > maximum || (totalBytesExpectedToWrite > 0 && totalBytesExpectedToWrite > maximum) {
+            lock.lock()
+            exceededLimit = true
+            lock.unlock()
+            downloadTask.cancel()
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        var shouldReport = false
+        lock.lock()
+        if totalBytesWritten >= maximum || now - lastReport >= 0.05 {
+            lastReport = now
+            shouldReport = true
+        }
+        lock.unlock()
+        if shouldReport {
+            progress?(max(0, totalBytesWritten))
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        if let http = downloadTask.response as? HTTPURLResponse, http.statusCode != 200 {
+            return
+        }
+        do {
+            let size = (try FileManager.default.attributesOfItem(atPath: location.path)[.size] as? NSNumber)?.int64Value ?? Int64.max
+            guard size <= maximum else {
+                lock.lock()
+                exceededLimit = true
+                lock.unlock()
+                return
+            }
+            if FileManager.default.fileExists(atPath: destination.path) {
+                try FileManager.default.removeItem(at: destination)
+            }
+            try FileManager.default.moveItem(at: location, to: destination)
+            lock.lock()
+            movedFile = true
+            finalSize = size
+            lock.unlock()
+        } catch {
+            lock.lock()
+            moveError = error
+            lock.unlock()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        session.finishTasksAndInvalidate()
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        let didExceed = exceededLimit
+        let didMove = movedFile
+        let size = finalSize
+        let fileMoveError = moveError
+        lock.unlock()
+        guard let cont else { return }
+
+        if didExceed {
+            try? FileManager.default.removeItem(at: destination)
+            cont.resume(throwing: UpdateFailure.invalid(L10n.text("更新下载响应或大小无效。")))
+            return
+        }
+        if let error {
+            try? FileManager.default.removeItem(at: destination)
+            cont.resume(throwing: error)
+            return
+        }
+        guard let http = task.response as? HTTPURLResponse else {
+            try? FileManager.default.removeItem(at: destination)
+            cont.resume(throwing: UpdateFailure.invalid(L10n.text("更新下载响应或大小无效。")))
+            return
+        }
+        if http.statusCode != 200 {
+            try? FileManager.default.removeItem(at: destination)
+            cont.resume(throwing: UpdateHTTPFailure.status(http.statusCode))
+            return
+        }
+        if let fileMoveError {
+            try? FileManager.default.removeItem(at: destination)
+            cont.resume(throwing: fileMoveError)
+            return
+        }
+        guard isAllowedURL(http.url), didMove, size <= maximum else {
+            try? FileManager.default.removeItem(at: destination)
+            cont.resume(throwing: UpdateFailure.invalid(L10n.text("更新下载响应或大小无效。")))
+            return
+        }
+        progress?(max(0, size))
+        cont.resume(returning: (destination, http))
+    }
+}
+
+/// Bridges Sparkle's non-interactive installation progress right into `UpdateProgressSheet`
+/// so clicking "更新并重启" never pops up a second separate progress window, while still
+/// surfacing any Sparkle errors or interactive retry actions cleanly.
+@MainActor final class SheetIntegratedUpdatePresenter: UpdateDialogPresenting {
+    private weak var coordinator: UpdateCoordinator?
+    private let fallback = LocalizedUpdateWindow()
+
+    init(coordinator: UpdateCoordinator) {
+        self.coordinator = coordinator
+    }
+
+    func show(
+        _ presentation: UpdateDialogPresentation,
+        activate: Bool,
+        primary: (() -> Void)?,
+        secondary: (() -> Void)?,
+        close: @escaping () -> Void
+    ) {
+        if primary != nil || !presentation.details.isEmpty {
+            coordinator?.updateEmbeddedInstallation(status: nil, progress: nil)
+            fallback.show(presentation, activate: activate, primary: primary, secondary: secondary, close: close)
+            return
+        }
+        fallback.close()
+        coordinator?.updateEmbeddedInstallation(status: presentation.title, progress: presentation.progress)
+    }
+
+    func close() {
+        coordinator?.updateEmbeddedInstallation(status: nil, progress: nil)
+        fallback.close()
+    }
+
+    func focus() {
+        fallback.focus()
     }
 }
 
@@ -87,6 +303,8 @@ private struct GitHubLatestRelease: Decodable {
     @Published private(set) var downloadProgress: UpdateDownloadProgress?
     @Published private(set) var isRelaying = false
     @Published private(set) var waitingForInstallation = false
+    @Published private(set) var installationStatusText: String?
+    @Published private(set) var installationProgress: Double?
     @Published private(set) var lastCheckCompletedAt: Date?
     var currentVersion: String
     var ftpSettings: () -> FTPSettings? = { nil }
@@ -112,6 +330,8 @@ private struct GitHubLatestRelease: Decodable {
     private var release: VerifiedRelease?
     private var discoveredRelease: (verified: VerifiedRelease, manifestBytes: Data, signatureBytes: Data)?
     private var downloadTask: Task<Void, Never>?
+    private var windowsRelayDownloadTask: Task<Void, Never>?
+    private var isDownloadingWindowsForRelay = false
     private let autoDownloadMacAssets: Bool
     private var timer: Timer?
     private var wakeObserver: NSObjectProtocol?
@@ -153,9 +373,21 @@ private struct GitHubLatestRelease: Decodable {
         timer?.invalidate()
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
         downloadTask?.cancel()
+        windowsRelayDownloadTask?.cancel()
         relayTask?.cancel()
     }
     var displayedVersion: String { currentVersion == "0.0.0" ? L10n.text("开发构建") : currentVersion }
+    var candidateCacheDirectory: URL? {
+        guard let version = candidateVersion, let verified = release, verified.manifest.version == version else { return nil }
+        return cacheDirectory(version: version, identity: verified.identity)
+    }
+    func makeInstallationPresenter() -> UpdateDialogPresenting {
+        SheetIntegratedUpdatePresenter(coordinator: self)
+    }
+    func updateEmbeddedInstallation(status: String?, progress: Double?) {
+        installationStatusText = status
+        installationProgress = progress
+    }
     var hasNewVersion: Bool { availableUpdate != nil || candidateVersion != nil }
     var activeNewVersion: String? { availableUpdate?.version ?? candidateVersion }
     var activeReleaseNotes: String {
@@ -439,7 +671,7 @@ private struct GitHubLatestRelease: Decodable {
                 statusSource = L10n.snapshot("当前已是最新版本")
                 state.schedule.succeeded(at: Date()); try save()
                 if channel.allowsRelay {
-                    Task { await self.downloadWindowsAssetsForRelay(verified: verified, base: base, directory: directory) }
+                    scheduleWindowsRelayDownload(verified: verified, base: base, directory: directory)
                 }
                 return
             }
@@ -455,7 +687,7 @@ private struct GitHubLatestRelease: Decodable {
                 state.schedule.succeeded(at: Date()); try save()
                 if !manual { emitLog(L10n.snapshotFormat("发现新版本 %@", String(describing: version)), false) }
                 if channel.allowsRelay {
-                    Task { await self.downloadWindowsAssetsForRelay(verified: verified, base: base, directory: directory) }
+                    scheduleWindowsRelayDownload(verified: verified, base: base, directory: directory)
                 }
                 return
             }
@@ -539,15 +771,28 @@ private struct GitHubLatestRelease: Decodable {
         }
     }
 
-    private func downloadWindowsAssetsForRelay(verified: VerifiedRelease, base: URL, directory: URL) async {
+    private func hasAllWindowsAssets(for verified: VerifiedRelease, in directory: URL) -> Bool {
+        let winAssets = selectedWindowsAssets(verified)
+        return winAssets.allSatisfy { FileManager.default.isReadableFile(atPath: directory.appendingPathComponent($0.name).path) }
+    }
+
+    private func scheduleWindowsRelayDownload(verified: VerifiedRelease, base: URL, directory: URL) {
+        guard channel.allowsRelay, !isDownloadingWindowsForRelay, !waitingForInstallation else { return }
         let winAssets = selectedWindowsAssets(verified)
         guard !winAssets.isEmpty else { return }
-        do {
-            try await downloadAndVerifyAssets(winAssets, verified: verified, base: base, directory: directory, reportProgress: false)
-            try await Task.detached(priority: .utility) { try UpdateVerifier.verifyWindowsFeed(verified, directory: directory) }.value
-            if release == nil { release = verified }
-            beginRelay()
-        } catch {}
+        isDownloadingWindowsForRelay = true
+        windowsRelayDownloadTask = Task {
+            defer {
+                isDownloadingWindowsForRelay = false
+                windowsRelayDownloadTask = nil
+            }
+            do {
+                try await downloadAndVerifyAssets(winAssets, verified: verified, base: base, directory: directory, reportProgress: false)
+                try await Task.detached(priority: .utility) { try UpdateVerifier.verifyWindowsFeed(verified, directory: directory) }.value
+                if release == nil { release = verified }
+                beginRelay()
+            } catch {}
+        }
     }
 
     private func performDownloadOfDiscoveredUpdate() async {
@@ -579,7 +824,11 @@ private struct GitHubLatestRelease: Decodable {
             isBackgroundDownloading = false
             emitLog(L10n.snapshotFormat("已验证发行版 %@，更新已缓存", String(describing: version)), false)
             if channel.allowsRelay {
-                Task { await self.downloadWindowsAssetsForRelay(verified: verified, base: base, directory: directory) }
+                if hasAllWindowsAssets(for: verified, in: directory) {
+                    beginRelay()
+                } else {
+                    scheduleWindowsRelayDownload(verified: verified, base: base, directory: directory)
+                }
             }
         } catch {
             let msg = failureMessage(error).rendered
@@ -607,27 +856,27 @@ private struct GitHubLatestRelease: Decodable {
         }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
         request.setValue("Shanchuan-Updater", forHTTPHeaderField: "User-Agent")
-        let delegate = BoundedUpdateDownload(maximum: maximum, progress: progress)
-        let (file, response) = try await session.download(for: request, delegate: delegate)
-        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-            try? FileManager.default.removeItem(at: file)
-            throw UpdateHTTPFailure.status(http.statusCode)
-        }
-        guard response is HTTPURLResponse, response.url?.scheme == "https",
-              (try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value ?? Int64.max <= maximum else {
-            try? FileManager.default.removeItem(at: file)
-            throw UpdateFailure.invalid(L10n.text("更新下载响应或大小无效。"))
-        }
         let temporary = root.appendingPathComponent(UUID().uuidString + ".download")
-        try FileManager.default.moveItem(at: file, to: temporary)
-        return temporary
+        let (file, _) = try await StreamingUpdateDownload.download(
+            request: request,
+            configuration: session.configuration,
+            destination: temporary,
+            maximum: maximum,
+            progress: progress
+        )
+        return file
     }
     private static func endpointIdentity(_ settings: FTPSettings) -> String {
         UpdateVerifier.sha256(Data("\(settings.host.lowercased()):\(settings.port)/\(settings.username)/\(settings.directory)".utf8))
     }
     private func beginRelay() {
         guard channel.allowsRelay else { return }
-        guard !isRelaying, !waitingForInstallation, let verified = release else { return }
+        guard !isRelaying, !waitingForInstallation, !isDownloadingWindowsForRelay, let verified = release else { return }
+        let directory = cacheDirectory(version: verified.manifest.version, identity: verified.identity)
+        if channel.requiresWindowsAssets && !hasAllWindowsAssets(for: verified, in: directory) {
+            scheduleWindowsRelayDownload(verified: verified, base: channel.assetBase(version: verified.manifest.version), directory: directory)
+            return
+        }
         let relayChoice = relayConfig()
         let settings = ftpSettings()
         let hasDirect = settings.map { !$0.host.isEmpty } ?? false
@@ -721,15 +970,26 @@ private struct GitHubLatestRelease: Decodable {
     }
     func installationCycleFinished(error: String? = nil) {
         waitingForInstallation = false
-        if let error { statusSource = L10n.snapshotCompose("更新安装已停止：%@", .literal(error)) }
-        else if let release { showCandidate(release) }
+        installationStatusText = nil
+        installationProgress = nil
+        if let error {
+            downloadFailureMessage = error
+            statusSource = L10n.snapshotCompose("更新安装已停止：%@", .literal(error))
+        } else if let release {
+            showCandidate(release)
+        }
     }
     func requestInstall() {
         // The explicit “Update and restart” click is approval for this exact
         // verified version and identity, never for a later discovered release.
         guard canInstall, let version = candidateVersion, let verified = release,
               verified.manifest.version == version else { return }
-        waitingForInstallation = true; statusSource = L10n.snapshot("已确认，等待当前传输完成后更新并重启…")
+        windowsRelayDownloadTask?.cancel()
+        waitingForInstallation = true
+        downloadFailureMessage = nil
+        installationStatusText = nil
+        installationProgress = nil
+        statusSource = L10n.snapshot("已确认，等待当前传输完成后更新并重启…")
         Task {
             while businessIsBusy() || isRelaying || isChecking { try? await Task.sleep(nanoseconds: 500_000_000) }
             do {
@@ -738,8 +998,18 @@ private struct GitHubLatestRelease: Decodable {
                 // Transfers may have started while checksums ran off the UI thread.
                 while businessIsBusy() || isRelaying || isChecking { try await Task.sleep(nanoseconds: 500_000_000) }
                 installationMayBegin?()
-                if install?(version) != true { waitingForInstallation = false }
-            } catch { statusSource = L10n.snapshotCompose("安装前验证失败：%@", .snapshot(failureMessage(error))); waitingForInstallation = false }
+                if install?(version) != true {
+                    waitingForInstallation = false
+                    installationStatusText = nil
+                    installationProgress = nil
+                }
+            } catch {
+                downloadFailureMessage = failureMessage(error).rendered
+                statusSource = L10n.snapshotCompose("安装前验证失败：%@", .snapshot(failureMessage(error)))
+                waitingForInstallation = false
+                installationStatusText = nil
+                installationProgress = nil
+            }
         }
     }
 }
