@@ -71,6 +71,7 @@ def windows_names(version):
     require(parse_tag('v' + version) == version, '版本无效。')
     return {
         'Shanchuan-win-x64-Setup.exe', 'Shanchuan-win-x64-Portable.zip', 'Shanchuan-win-x64.zip',
+        'Shanchuan-rust-win-x64.zip',
         f'Shanchuan-{version}-win-x64-full.nupkg', 'assets.win-x64.json',
         'RELEASES-win-x64', 'releases.win-x64.json',
     }
@@ -159,7 +160,7 @@ def archive_members(members, version):
         total += member.file_size
         require(total <= MAX_UNCOMPRESSED_BYTES, 'Windows artifact 解压总大小超过限制。')
         found[basename] = member
-    require(set(found) == expected, 'Windows artifact 未包含且仅包含本版本的七个规范文件。')
+    require(set(found) == expected, 'Windows artifact 未包含且仅包含本版本的八个规范文件。')
     return found
 
 
@@ -217,11 +218,19 @@ def validate_windows_files(files, version):
     parts = lines[0].split() if len(lines) == 1 else []
     require(len(parts) == 3 and parts[0].lower() == sha1 and parts[1:] == [full_name, str(full.stat().st_size)],
             'RELEASES 索引的包名、大小或 SHA-1 不匹配。')
+    rust_zip = files['Shanchuan-rust-win-x64.zip']
+    with zipfile.ZipFile(rust_zip) as zipped:
+        rust_members = [m for m in zipped.infolist() if not m.is_dir()]
+        require(len(rust_members) == 1 and rust_members[0].filename == 'Shanchuan.exe',
+                'Rust Windows 更新包必须仅包含根目录的 Shanchuan.exe。')
+        require(0 < rust_members[0].file_size <= MAX_ARTIFACT_BYTES, 'Rust Windows 主程序大小无效。')
+        with zipped.open(rust_members[0]) as exe_stream:
+            require(exe_stream.read(2) == b'MZ', 'Rust Windows 更新包中的 Shanchuan.exe 不是有效 PE 可执行文件。')
     return hashes
 
 
 def checksum_bytes(hashes, version):
-    require(set(hashes) == windows_names(version) | {MAC_ZIP, MAC_DMG}, '校验文件必须仅覆盖七个 Windows 附件和两个 Mac 附件。')
+    require(set(hashes) == windows_names(version) | {MAC_ZIP, MAC_DMG}, '校验文件必须仅覆盖八个 Windows 附件和两个 Mac 附件。')
     return ''.join(f'{digest_value(hashes[name])}  {name}\n' for name in sorted(hashes)).encode('ascii')
 
 

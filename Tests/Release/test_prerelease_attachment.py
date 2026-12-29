@@ -28,7 +28,11 @@ class PrereleaseAttachmentTests(unittest.TestCase):
         self.files = {}
         for name in attachment.windows_names(self.version):
             path = self.root / name
-            path.write_bytes(('synthetic fixture: ' + name).encode())
+            if name == 'Shanchuan-rust-win-x64.zip':
+                with zipfile.ZipFile(path, 'w') as zipped:
+                    zipped.writestr('Shanchuan.exe', b'MZ-synthetic-rust-exe')
+            else:
+                path.write_bytes(('synthetic fixture: ' + name).encode())
             self.files[name] = path
         self.full_name = f'Shanchuan-{self.version}-win-x64-full.nupkg'
         full = self.files[self.full_name].read_bytes()
@@ -132,6 +136,10 @@ class PrereleaseAttachmentTests(unittest.TestCase):
         self.write_assets()
         self.files['RELEASES-win-x64'].write_text('0' * 40 + ' ' + self.full_name + ' 12\n')
         with self.assertRaises(ValueError): attachment.validate_windows_files(self.files, self.version)
+        self.files['RELEASES-win-x64'].write_text('\ufeff' + self.entry['SHA1'] + ' ' + self.full_name + ' ' + str(len(self.files[self.full_name].read_bytes())) + '\n')
+        with zipfile.ZipFile(self.files['Shanchuan-rust-win-x64.zip'], 'w') as zipped:
+            zipped.writestr('Shanchuan.exe', b'NOT-PE')
+        with self.assertRaises(ValueError): attachment.validate_windows_files(self.files, self.version)
 
     def test_duplicate_feed_properties_and_extra_package_are_rejected(self):
         self.files['releases.win-x64.json'].write_text('{"Assets":[],"Assets":[]}')
@@ -143,7 +151,7 @@ class PrereleaseAttachmentTests(unittest.TestCase):
         archive = self.root / 'artifact.zip'
         with zipfile.ZipFile(archive, 'w') as zipped:
             for name, path in self.files.items():
-                zipped.write(path, name if name == 'Shanchuan-win-x64.zip' else 'releases/' + name)
+                zipped.write(path, name if name in {'Shanchuan-win-x64.zip', 'Shanchuan-rust-win-x64.zip'} else 'releases/' + name)
         extracted = attachment.unpack_artifact(archive, self.root / 'safe-output', self.version, attachment.sha256(archive))
         self.assertEqual(set(self.files), set(extracted))
         self.assertEqual(attachment.validate_windows_files(self.files, self.version), attachment.validate_windows_files(extracted, self.version))
@@ -168,7 +176,7 @@ class PrereleaseAttachmentTests(unittest.TestCase):
         hashes = attachment.validate_windows_files(self.files, self.version)
         missing, sums = attachment.attachment_plan(self.release, self.tag, self.sha, self.files, hashes, self.mac)
         self.assertEqual(attachment.windows_names(self.version) | {'SHA256SUMS'}, set(missing))
-        self.assertEqual(9, len(sums.splitlines()))
+        self.assertEqual(10, len(sums.splitlines()))
         names = {line.decode().split('  ')[1] for line in sums.splitlines()}
         self.assertEqual(attachment.windows_names(self.version) | set(self.mac), names)
         self.assertNotIn(attachment.MAC_ZIP, missing)

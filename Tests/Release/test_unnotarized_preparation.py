@@ -95,7 +95,7 @@ class UnnotarizedPreparationTests(unittest.TestCase):
     def test_partial_uploads_only_plan_missing_extra_files_and_retries_are_idempotent(self):
         missing, sums = preparation.final_plan(self.release, self.tag, self.sha, self.mac, self.files)
         self.assertEqual(preparation.EXTRAS, set(missing))
-        self.assertEqual(12, len(sums.splitlines()))
+        self.assertEqual(13, len(sums.splitlines()))
         self.release['assets'].append(self.remote('appcast.xml'))
         self.assertEqual(preparation.EXTRAS - {'appcast.xml'},
                          set(preparation.final_plan(self.release, self.tag, self.sha, self.mac, self.files)[0]))

@@ -68,7 +68,7 @@ def draft_assets(release, tag, checkout_sha, mac):
             require(item['size'] <= 256, '既有清单签名过大。')
         found[name] = item
         folded.add(name.casefold())
-    require(base_names(version) <= set(found), '必须先补齐九个 Mac/Windows 基础包。')
+    require(base_names(version) <= set(found), '必须先补齐全部 Mac/Windows 基础包。')
     for name, digest in mac.items():
         require(attachment.api_digest(found[name]['digest']) == attachment.digest_value(digest), 'Mac 包摘要与指定输入不一致。')
         require(found[name]['size'] <= MAX_MAC_BYTES, 'Mac 包大小超过上限。')
@@ -85,7 +85,7 @@ def validate_checksum(data, found, version):
     accepted = [checksum_bytes(base)]
     if EXTRAS <= set(found):
         accepted.append(checksum_bytes(base | {name: attachment.api_digest(found[name]['digest']) for name in EXTRAS}))
-    require(data in accepted, '既有校验文件并非本次九个基础包或十二个最终附件的准确校验。')
+    require(data in accepted, '既有校验文件并非本次基础包或最终附件的准确校验。')
 
 
 def archive_name(member):
@@ -261,7 +261,7 @@ def expected_manifest_signature(directory, existing_signature):
 def final_plan(release, tag, sha, mac, files):
     version = attachment.parse_tag(tag)
     found = draft_assets(release, tag, sha, mac)
-    require(set(files) == base_names(version) | EXTRAS, '最终附件集合必须是十二项。')
+    require(set(files) == base_names(version) | EXTRAS, '最终附件集合不完整。')
     missing = []
     for name, path in files.items():
         digest = attachment.sha256(path)
@@ -383,11 +383,12 @@ def prepare(args):
             final = api.refresh_release(release['id'])
             final_found = draft_assets(final, args.tag, sha, mac)
             missing, sums = final_plan(final, args.tag, sha, mac, files)
-            require(not missing and len(final_found) == 13 and
+            expected_total = len(base_names(version) | EXTRAS) + 1
+            require(not missing and len(final_found) == expected_total and
                     final_found[attachment.CHECKSUMS]['size'] == len(sums) and
                     attachment.api_digest(final_found[attachment.CHECKSUMS]['digest']) == hashlib.sha256(sums).hexdigest(),
                     '最终草稿不完整或校验不符。')
-            report = {'version': version, 'sourceSHA': sha, 'releaseId': release['id'], 'assets': 13,
+            report = {'version': version, 'sourceSHA': sha, 'releaseId': release['id'], 'assets': expected_total,
                       'buildNumber': build, 'unnotarized': True, 'codeSignatureVerified': True,
                       'sparkleSignatureVerified': True, 'manifestSignatureVerified': True,
                       'draft': True, 'published': False, 'checksumsSHA256': hashlib.sha256(sums).hexdigest()}
