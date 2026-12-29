@@ -117,6 +117,22 @@ impl UpdateManifest {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateSource {
+    InternalFtp { batch_dir: String },
+    ExternalGitHub { download_url: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredRustUpdate {
+    pub manifest: UpdateManifest,
+    pub asset: UpdateAsset,
+    pub manifest_bytes: Vec<u8>,
+    pub signature_bytes: Vec<u8>,
+    pub manifest_hash: String,
+    pub source: UpdateSource,
+}
+
 #[derive(Debug, Clone)]
 pub struct VerifiedRustUpdate {
     pub manifest: UpdateManifest,
@@ -155,6 +171,8 @@ pub struct UpdateState {
     pub candidate_version: Option<String>,
     #[serde(default)]
     pub candidate_manifest_hash: Option<String>,
+    #[serde(default)]
+    pub skipped_version: Option<String>,
     #[serde(default)]
     pub relayed_keys: Vec<String>,
 }
@@ -461,6 +479,12 @@ impl UpdateStore {
             fs::rename(&tmp, &path).map_err(|_| err.to_string())?;
         }
         Ok(())
+    }
+
+    pub fn set_skipped_version(&self, version: Option<String>) -> Result<(), String> {
+        let mut state = self.load_state();
+        state.skipped_version = version;
+        self.save_state(&state)
     }
 
     /// Loads and re-verifies a cached update candidate if newer than `current_version`
@@ -818,6 +842,428 @@ where
     client.quit();
     let _ = fs::remove_dir_all(&staging_root);
     outcome
+}
+
+/// Internal mode ONLY (stage 1): read-only discovery that fetches & verifies ONLY
+/// `update-manifest.json` + `update-manifest.sig` so the GUI can display the green dot,
+/// top banner, and release notes before downloading the ZIP upon user click.
+#[allow(clippy::too_many_arguments)]
+pub fn discover_internal_update(
+    store: &UpdateStore,
+    verifier: &UpdateManifestVerifier,
+    current_version: &str,
+    settings: &AppSettings,
+    password: &str,
+    cancel: &AtomicBool,
+    lang: Language,
+) -> Result<Option<DiscoveredRustUpdate>, String> {
+    require_receive(settings, lang)?;
+    validate_credentials(settings, password, lang)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(tr(lang, "err.cancelled"));
+    }
+
+    let current = ReleaseVersion::parse(current_version, lang)?;
+    let mut state = store.load_state();
+    let mut minimum = current;
+    if let Some(highest) = state.highest_seen_version.as_deref() {
+        if let Ok(hv) = ReleaseVersion::parse(highest, lang) {
+            if hv > minimum {
+                minimum = hv;
+            }
+        }
+    }
+
+    let config = FtpConfig {
+        host: settings.host.trim().to_string(),
+        port: settings.port,
+        username: settings.username.clone(),
+        password: password.to_string(),
+        connect_timeout: Duration::from_secs(15),
+        io_timeout: Duration::from_secs(60),
+        deadline: None,
+    };
+    let mut client = FtpClient::connect_with_cancel(&config, cancel, lang)?;
+    let root = ftp_update_root(settings);
+
+    let version_entries = list_child_names(&mut client, &root, lang)?;
+    let mut versions: Vec<(ReleaseVersion, String)> = version_entries
+        .into_iter()
+        .filter_map(|name| {
+            let parsed = ReleaseVersion::parse(&name, lang).ok()?;
+            if parsed > minimum {
+                Some((parsed, name))
+            } else {
+                None
+            }
+        })
+        .collect();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    versions.truncate(32);
+
+    let staging_root = store
+        .root
+        .join(format!(".discover-{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&staging_root).map_err(|e| e.to_string())?;
+
+    let outcome = (|| -> Result<Option<DiscoveredRustUpdate>, String> {
+        let mut last_error: Option<String> = None;
+        for (_parsed_ver, version_name) in versions {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(tr(lang, "err.cancelled"));
+            }
+            let version_path = format!("{root}/{version_name}");
+            let batches: Vec<String> = list_child_names(&mut client, &version_path, lang)?
+                .into_iter()
+                .filter(|b| is_batch_id(b))
+                .collect();
+
+            for batch in batches {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(tr(lang, "err.cancelled"));
+                }
+                let batch_dir = format!("{version_path}/{batch}");
+                let files = list_child_names(&mut client, &batch_dir, lang)?;
+                if !files.iter().any(|f| f == MANIFEST_NAME)
+                    || !files.iter().any(|f| f == SIGNATURE_NAME)
+                {
+                    continue;
+                }
+                let attempt = (|| -> Result<DiscoveredRustUpdate, String> {
+                    let manifest_local = staging_root.join(format!("{batch}-{MANIFEST_NAME}"));
+                    let sig_local = staging_root.join(format!("{batch}-{SIGNATURE_NAME}"));
+                    client.download_file_bounded(
+                        &format!("{batch_dir}/{MANIFEST_NAME}"),
+                        &manifest_local,
+                        MAX_MANIFEST_BYTES as u64,
+                        cancel,
+                        lang,
+                        |_| {},
+                    )?;
+                    client.download_file_bounded(
+                        &format!("{batch_dir}/{SIGNATURE_NAME}"),
+                        &sig_local,
+                        MAX_SIGNATURE_BYTES as u64,
+                        cancel,
+                        lang,
+                        |_| {},
+                    )?;
+                    let manifest_bytes = fs::read(&manifest_local).map_err(|e| e.to_string())?;
+                    let sig_bytes = fs::read(&sig_local).map_err(|e| e.to_string())?;
+                    let manifest =
+                        verifier.verify(&manifest_bytes, &sig_bytes, "stable", lang)?;
+                    if manifest.version != version_name {
+                        return Err(tr(lang, "err.update_dir_version_mismatch"));
+                    }
+                    if ReleaseVersion::parse(&manifest.version, lang)? <= minimum {
+                        return Err(tr(lang, "err.update_downgrade_rejected"));
+                    }
+                    let asset = manifest
+                        .rust_windows_asset()
+                        .cloned()
+                        .ok_or_else(|| tr(lang, "err.update_missing_rust_asset"))?;
+                    let manifest_hash = sha256_bytes_hex(&manifest_bytes);
+                    Ok(DiscoveredRustUpdate {
+                        manifest,
+                        asset,
+                        manifest_bytes,
+                        signature_bytes: sig_bytes,
+                        manifest_hash,
+                        source: UpdateSource::InternalFtp { batch_dir },
+                    })
+                })();
+                match attempt {
+                    Ok(discovered) => {
+                        state.record_check_success(Local::now(), false);
+                        let _ = store.save_state(&state);
+                        return Ok(Some(discovered));
+                    }
+                    Err(err) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(tr(lang, "err.cancelled"));
+                        }
+                        last_error = Some(err);
+                    }
+                }
+            }
+        }
+        if let Some(err) = last_error {
+            state.record_check_failure(Local::now(), Utc::now());
+            let _ = store.save_state(&state);
+            return Err(tr_fmt(lang, "err.update_internal_unavailable", &[&err]));
+        }
+        state.record_check_success(Local::now(), false);
+        let _ = store.save_state(&state);
+        Ok(None)
+    })();
+
+    client.quit();
+    let _ = fs::remove_dir_all(&staging_root);
+    outcome
+}
+
+/// External mode ONLY (stage 1): checks GitHub Releases and verifies ONLY the signed manifest
+/// without downloading the full ZIP until the user clicks "更新".
+#[cfg(feature = "relay-client")]
+#[allow(clippy::too_many_arguments)]
+pub fn discover_external_github_update(
+    store: &UpdateStore,
+    verifier: &UpdateManifestVerifier,
+    current_version: &str,
+    settings: &AppSettings,
+    cancel: &AtomicBool,
+    lang: Language,
+) -> Result<Option<DiscoveredRustUpdate>, String> {
+    require_upload(settings, lang)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(tr(lang, "err.cancelled"));
+    }
+
+    let current = ReleaseVersion::parse(current_version, lang)?;
+    let mut state = store.load_state();
+
+    let agent = build_github_agent();
+    let meta_url = format!("https://api.github.com/repos/{UPDATE_REPO}/releases/latest");
+    let meta_resp = agent
+        .get(&meta_url)
+        .header("User-Agent", "Shanchuan-Updater")
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| tr_fmt(lang, "err.update_github_failed", &[&e.to_string()]))?;
+    let status = meta_resp.status().as_u16();
+    if status == 404 {
+        state.record_check_success(Local::now(), true);
+        let _ = store.save_state(&state);
+        return Ok(None);
+    }
+    if status != 200 {
+        state.record_check_failure(Local::now(), Utc::now());
+        let _ = store.save_state(&state);
+        return Err(tr_fmt(lang, "err.update_http_status", &[&status.to_string()]));
+    }
+
+    #[derive(Deserialize)]
+    struct GitHubLatest {
+        tag_name: String,
+        draft: bool,
+        prerelease: bool,
+    }
+    let meta_bytes = read_bounded_body(meta_resp, 2 * 1024 * 1024, cancel, lang)?;
+    let meta: GitHubLatest = serde_json::from_slice(&meta_bytes)
+        .map_err(|_| tr(lang, "err.update_manifest_invalid"))?;
+    if meta.draft || meta.prerelease {
+        return Err(tr(lang, "err.update_prerelease_rejected"));
+    }
+    let version_str = meta
+        .tag_name
+        .strip_prefix('v')
+        .ok_or_else(|| tr(lang, "err.update_invalid_version"))?;
+    let latest = ReleaseVersion::parse(version_str, lang)?;
+    if latest < current {
+        return Err(tr(lang, "err.update_downgrade_rejected"));
+    }
+    if let Some(highest) = state.highest_seen_version.as_deref() {
+        if let Ok(hv) = ReleaseVersion::parse(highest, lang) {
+            if latest < hv {
+                return Err(tr(lang, "err.update_downgrade_rejected"));
+            }
+        }
+    }
+
+    let base_url = format!("https://github.com/{UPDATE_REPO}/releases/download/v{version_str}");
+    let manifest_bytes = download_https_bytes(
+        &agent,
+        &format!("{base_url}/{MANIFEST_NAME}"),
+        MAX_MANIFEST_BYTES,
+        cancel,
+        lang,
+    )?;
+    let sig_bytes = download_https_bytes(
+        &agent,
+        &format!("{base_url}/{SIGNATURE_NAME}"),
+        MAX_SIGNATURE_BYTES,
+        cancel,
+        lang,
+    )?;
+    let manifest = verifier.verify(&manifest_bytes, &sig_bytes, "stable", lang)?;
+    if manifest.version != version_str {
+        return Err(tr(lang, "err.update_dir_version_mismatch"));
+    }
+    state.record_check_success(Local::now(), true);
+    let _ = store.save_state(&state);
+
+    if latest == current {
+        return Ok(None);
+    }
+    let Some(asset) = manifest.rust_windows_asset().cloned() else {
+        return Ok(None);
+    };
+    let manifest_hash = sha256_bytes_hex(&manifest_bytes);
+    let download_url = format!("{base_url}/{}", asset.name);
+    Ok(Some(DiscoveredRustUpdate {
+        manifest,
+        asset,
+        manifest_bytes,
+        signature_bytes: sig_bytes,
+        manifest_hash,
+        source: UpdateSource::ExternalGitHub { download_url },
+    }))
+}
+
+/// Stage 2: downloads, verifies (SHA-256 + ZIP/PE + P-256 manifest), and caches a discovered update
+/// with live progress updates when the user clicks "更新".
+#[allow(clippy::too_many_arguments)]
+pub fn download_discovered_update<F>(
+    store: &UpdateStore,
+    discovered: &DiscoveredRustUpdate,
+    verifier: &UpdateManifestVerifier,
+    settings: &AppSettings,
+    password: &str,
+    cancel: &AtomicBool,
+    lang: Language,
+    mut on_progress: F,
+) -> Result<VerifiedRustUpdate, String>
+where
+    F: FnMut(UpdateDownloadProgress),
+{
+    if cancel.load(Ordering::Relaxed) {
+        return Err(tr(lang, "err.cancelled"));
+    }
+    let cache_dir = store.cache_dir(&discovered.manifest.version, &discovered.manifest_hash);
+    if let Ok(existing) = load_and_verify_cache_dir(&cache_dir, verifier, cancel, lang) {
+        let mut state = store.load_state();
+        state.candidate_version = Some(existing.manifest.version.clone());
+        state.candidate_manifest_hash = Some(existing.manifest_hash.clone());
+        state.highest_seen_version = Some(existing.manifest.version.clone());
+        let _ = store.save_state(&state);
+        return Ok(existing);
+    }
+
+    let staging_root = store
+        .root
+        .join(format!(".staging-{}", Uuid::new_v4().simple()));
+    fs::create_dir_all(&staging_root).map_err(|e| e.to_string())?;
+    let zip_local = staging_root.join(&discovered.asset.name);
+    let total_size = discovered.asset.size;
+
+    let outcome = (|| -> Result<VerifiedRustUpdate, String> {
+        let mut last_emit = Instant::now() - PROGRESS_THROTTLE;
+        on_progress(UpdateDownloadProgress {
+            version: discovered.manifest.version.clone(),
+            asset_name: discovered.asset.name.clone(),
+            downloaded_bytes: 0,
+            total_bytes: total_size,
+            is_verifying: false,
+        });
+
+        match &discovered.source {
+            UpdateSource::InternalFtp { batch_dir } => {
+                require_receive(settings, lang)?;
+                validate_credentials(settings, password, lang)?;
+                let config = FtpConfig {
+                    host: settings.host.trim().to_string(),
+                    port: settings.port,
+                    username: settings.username.clone(),
+                    password: password.to_string(),
+                    connect_timeout: Duration::from_secs(15),
+                    io_timeout: Duration::from_secs(60),
+                    deadline: None,
+                };
+                let mut client = FtpClient::connect_with_cancel(&config, cancel, lang)?;
+                let res = client.download_file_bounded(
+                    &format!("{batch_dir}/{}", discovered.asset.name),
+                    &zip_local,
+                    total_size,
+                    cancel,
+                    lang,
+                    |received| {
+                        let is_edge = received == 0 || received >= total_size;
+                        if !is_edge && last_emit.elapsed() < PROGRESS_THROTTLE {
+                            return;
+                        }
+                        last_emit = Instant::now();
+                        on_progress(UpdateDownloadProgress {
+                            version: discovered.manifest.version.clone(),
+                            asset_name: discovered.asset.name.clone(),
+                            downloaded_bytes: received.min(total_size),
+                            total_bytes: total_size,
+                            is_verifying: false,
+                        });
+                    },
+                );
+                client.quit();
+                res?;
+            }
+            UpdateSource::ExternalGitHub { download_url } => {
+                #[cfg(feature = "relay-client")]
+                {
+                    require_upload(settings, lang)?;
+                    let agent = build_github_agent();
+                    download_https_file(
+                        &agent,
+                        download_url,
+                        &zip_local,
+                        total_size,
+                        cancel,
+                        lang,
+                        |received| {
+                            let is_edge = received == 0 || received >= total_size;
+                            if !is_edge && last_emit.elapsed() < PROGRESS_THROTTLE {
+                                return;
+                            }
+                            last_emit = Instant::now();
+                            on_progress(UpdateDownloadProgress {
+                                version: discovered.manifest.version.clone(),
+                                asset_name: discovered.asset.name.clone(),
+                                downloaded_bytes: received.min(total_size),
+                                total_bytes: total_size,
+                                is_verifying: false,
+                            });
+                        },
+                    )?;
+                }
+                #[cfg(not(feature = "relay-client"))]
+                {
+                    let _ = download_url;
+                    return Err(tr(lang, "err.relay_unsupported"));
+                }
+            }
+        }
+
+        on_progress(UpdateDownloadProgress {
+            version: discovered.manifest.version.clone(),
+            asset_name: discovered.asset.name.clone(),
+            downloaded_bytes: total_size,
+            total_bytes: total_size,
+            is_verifying: true,
+        });
+        store.commit_verified_bundle(
+            &discovered.manifest_bytes,
+            &discovered.signature_bytes,
+            &zip_local,
+            verifier,
+            cancel,
+            lang,
+        )
+    })();
+
+    let _ = fs::remove_dir_all(&staging_root);
+    let verified = outcome?;
+    let mut state = store.load_state();
+    state.candidate_version = Some(verified.manifest.version.clone());
+    state.candidate_manifest_hash = Some(verified.manifest_hash.clone());
+    if let Ok(parsed_ver) = ReleaseVersion::parse(&verified.manifest.version, lang) {
+        let update_highest = state
+            .highest_seen_version
+            .as_deref()
+            .and_then(|s| ReleaseVersion::parse(s, lang).ok())
+            .is_none_or(|prev| parsed_ver > prev);
+        if update_highest {
+            state.highest_seen_version = Some(verified.manifest.version.clone());
+        }
+    }
+    let _ = store.save_state(&state);
+    Ok(verified)
 }
 
 /// External mode ONLY: checks GitHub Releases for a signed Windows Rust update,

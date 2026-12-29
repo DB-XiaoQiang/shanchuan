@@ -72,4 +72,41 @@ final class UpdateProgressViewTests: XCTestCase {
         }
         XCTAssertEqual(installs, 0, "Layout and language changes must never count as installation approval")
     }
+
+    @MainActor func testMinimalSidebarFooterTopBannerAndDownloadSheetLayoutInBothLanguages() throws {
+        let suite = "shanchuan-update-ux." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite)), previous = L10n.language
+        defer { L10n.setLanguage(previous, defaults: defaults); defaults.removePersistentDomain(forName: suite) }
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let coordinator = UpdateCoordinator(root: root, currentVersion: "0.2.5", publicKey: "synthetic",
+            autoDownloadMacAssets: false,
+            dataLoader: { _, _ in throw UpdateHTTPFailure.status(404) })
+        var installs = 0
+        coordinator.install = { _ in installs += 1; return true }
+
+        for language in AppLanguage.allCases {
+            L10n.setLanguage(language, defaults: defaults)
+            let footer = NSHostingView(rootView: SidebarVersionFooter(updates: coordinator, enabled: true)
+                .frame(width: 190).background(Color(nsColor: .windowBackgroundColor)))
+            let footerSize = footer.fittingSize
+            XCTAssertEqual(footerSize.width, 190, accuracy: 1)
+            XCTAssertGreaterThan(footerSize.height, 12)
+            XCTAssertLessThan(footerSize.height, 48, "无新版本时左下角只展示极简当前版本，不能占据过多高度")
+
+            let banner = NSHostingView(rootView: UpdateAvailableBanner(updates: coordinator)
+                .frame(width: 720).background(Color(nsColor: .windowBackgroundColor)))
+            banner.frame = NSRect(origin: .zero, size: banner.fittingSize)
+            banner.layoutSubtreeIfNeeded()
+
+            let sheet = NSHostingView(rootView: UpdateProgressSheet(updates: coordinator)
+                .background(Color(nsColor: .windowBackgroundColor)))
+            let sheetSize = sheet.fittingSize
+            XCTAssertGreaterThan(sheetSize.width, 400)
+            XCTAssertGreaterThan(sheetSize.height, 200)
+            XCTAssertLessThan(sheetSize.height, 420)
+        }
+        XCTAssertEqual(installs, 0)
+    }
 }

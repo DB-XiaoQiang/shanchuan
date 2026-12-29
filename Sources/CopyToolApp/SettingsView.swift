@@ -13,10 +13,14 @@ struct SettingsView: View {
     @State private var autostartError = ""
     @ObservedObject private var windowAccess: SettingsWindowAccess
     let session: SettingsPageSession
+    let updates: UpdateCoordinator?
+    let updatesEnabled: Bool
 
-    init(model: AppModel, session: SettingsPageSession) {
+    init(model: AppModel, session: SettingsPageSession, updates: UpdateCoordinator? = nil, updatesEnabled: Bool = true) {
         self.model = model
         self.session = session
+        self.updates = updates
+        self.updatesEnabled = updatesEnabled
         autosave = session.autosave
         connectionTest = session.connectionTest
         windowAccess = session.windowAccess
@@ -116,6 +120,9 @@ struct SettingsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }.disabled(!model.allowsBusinessTransfers)
                 Section(L10n.text("复制发送 / 粘贴快捷键")) { ShortcutSettingsView(model: model) }.disabled(!model.allowsBusinessTransfers)
+                if let updates {
+                    SettingsUpdateSection(updates: updates, enabled: updatesEnabled)
+                }
             }.formStyle(.grouped)
             if !migrationError.rendered.isEmpty { Text(migrationError.rendered).foregroundStyle(.red) }
             if !autostartError.isEmpty { Text(L10n.format("开机启动：%@", String(describing: autostartError))).foregroundStyle(.red) }
@@ -177,6 +184,43 @@ struct SettingsView: View {
         case .success, .successRelay: return "checkmark.circle.fill"
         case .failed: return "exclamationmark.circle.fill"
         default: return "network"
+        }
+    }
+}
+
+private struct SettingsUpdateSection: View {
+    @ObservedObject private var appLanguage = AppLanguageStore.shared
+    @ObservedObject var updates: UpdateCoordinator
+    let enabled: Bool
+
+    var body: some View {
+        let _ = appLanguage.language
+        Section(L10n.text("应用更新")) {
+            HStack {
+                Text(L10n.format("当前版本 %@", "v" + updates.displayedVersion))
+                if updates.hasNewVersion {
+                    Circle().fill(Color.green).frame(width: 8, height: 8)
+                }
+                Spacer()
+                Button(updates.checkButtonTitle) {
+                    updates.check()
+                }
+                .disabled(!enabled || !updates.canCheck)
+                if updates.hasNewVersion {
+                    Button(L10n.text("查看新版本")) {
+                        updates.openUpdateModal()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!enabled)
+                }
+            }
+            Text(updates.status).font(.caption).foregroundStyle(.secondary)
+            if let checked = updates.lastCheckCompletedAt {
+                Text(L10n.text("最近检查：") + L10n.date(checked)).font(.caption2).foregroundStyle(.secondary)
+            }
+            if !updates.relayStatus.isEmpty {
+                Text(updates.relayStatus).font(.caption2).foregroundStyle(.secondary)
+            }
         }
     }
 }

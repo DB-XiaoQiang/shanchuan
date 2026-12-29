@@ -44,11 +44,19 @@ impl eframe::App for ShanchuanApp {
             });
 
         // Main content area
-        egui::CentralPanel::default().show(ctx, |ui| match self.page {
-            NavPage::History => self.render_history_page(ui),
-            NavPage::Logs => self.render_logs_page(ui),
-            NavPage::Settings => self.render_settings_page(ui),
+        egui::CentralPanel::default().show(ctx, |ui| {
+            self.render_update_top_banner(ui, ctx);
+            match self.page {
+                NavPage::History => self.render_history_page(ui),
+                NavPage::Logs => self.render_logs_page(ui),
+                NavPage::Settings => self.render_settings_page(ui),
+            }
         });
+
+        // Update download progress & release notes dialog
+        if self.show_update_dialog {
+            self.render_update_dialog(ctx);
+        }
 
         // On Windows, progress renders in a dedicated non-activating Win32 top-right desktop
         // notification window; on non-Windows builds, fall back to the in-window floating card.
@@ -66,6 +74,7 @@ impl eframe::App for ShanchuanApp {
             || self.overlay_controller.is_previewing()
             || self.receive_checking
             || self.update_checking
+            || self.update_downloading
         {
             Duration::from_millis(100)
         } else {
@@ -185,93 +194,368 @@ impl ShanchuanApp {
             }
 
             ui.add_space(6.0);
-            self.render_sidebar_update_panel(ui);
+            self.render_sidebar_version_footer(ui);
         });
     }
 
-    fn render_sidebar_update_panel(&mut self, ui: &mut egui::Ui) {
+    /// Minimal bottom-left version indicator: shows ONLY current version when up to date,
+    /// and adds a green notification dot when a newer verified version is available.
+    fn render_sidebar_version_footer(&mut self, ui: &mut egui::Ui) {
         let lang = self.lang();
-        let ctx = ui.ctx().clone();
+        let version_text = tr_fmt(
+            lang,
+            "update.current_version_short",
+            &[env!("CARGO_PKG_VERSION")],
+        );
+        if let Some(new_ver) = self.active_new_version().map(|s| s.to_string()) {
+            let pct_suffix = if self.update_downloading && self.update_background_download {
+                self.update_download.as_ref().map(|dl| {
+                    let pct = if dl.total_bytes > 0 {
+                        ((dl.downloaded_bytes as f64 / dl.total_bytes as f64) * 100.0)
+                            .clamp(0.0, 100.0) as u32
+                    } else {
+                        0
+                    };
+                    format!("{pct}%")
+                })
+            } else {
+                None
+            };
+            let resp = ui
+                .horizontal(|ui| {
+                    let label = ui.add(
+                        egui::Label::new(RichText::new(&version_text).small().weak())
+                            .sense(egui::Sense::click()),
+                    );
+                    let (dot_rect, dot_resp) =
+                        ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::click());
+                    ui.painter().circle_filled(
+                        dot_rect.center(),
+                        4.0,
+                        Color32::from_rgb(34, 197, 94),
+                    );
+                    if let Some(pct) = pct_suffix {
+                        ui.label(RichText::new(pct).small().weak());
+                    }
+                    label.union(dot_resp)
+                })
+                .inner
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tr_fmt(lang, "update.new_version_tooltip", &[&new_ver]));
+            if resp.clicked() {
+                self.open_update_dialog();
+            }
+        } else {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&version_text).small().weak());
+            });
+        }
+    }
+
+    fn render_update_top_banner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if !self.should_show_update_banner() {
+            return;
+        }
+        let Some(version) = self.active_new_version().map(|s| s.to_string()) else {
+            return;
+        };
+        let lang = self.lang();
+        let is_ready = self.is_current_update_ready();
+        let notes_preview = self
+            .active_release_notes()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+
         egui::Frame::new()
-            .fill(ui.visuals().faint_bg_color)
-            .stroke(Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color))
+            .fill(Color32::from_rgba_unmultiplied(34, 197, 94, 28))
+            .stroke(Stroke::new(
+                1.0_f32,
+                Color32::from_rgba_unmultiplied(34, 197, 94, 96),
+            ))
             .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(8))
+            .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(tr(lang, "update.panel_title")).small().strong());
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(
+                        dot_rect.center(),
+                        4.0,
+                        Color32::from_rgb(34, 197, 94),
+                    );
+                    ui.vertical(|ui| {
+                        let headline = if self.update_downloading {
+                            let pct = self
+                                .update_download
+                                .as_ref()
+                                .map(|dl| {
+                                    if dl.total_bytes > 0 {
+                                        format!(
+                                            "{:.0}%",
+                                            ((dl.downloaded_bytes as f64 / dl.total_bytes as f64)
+                                                * 100.0)
+                                                .clamp(0.0, 100.0)
+                                        )
+                                    } else {
+                                        "0%".to_string()
+                                    }
+                                })
+                                .unwrap_or_else(|| "0%".to_string());
+                            tr_fmt(lang, "update.banner_bg_downloading", &[&version, &pct])
+                        } else if is_ready {
+                            tr_fmt(lang, "update.banner_downloaded", &[&version])
+                        } else {
+                            tr_fmt(lang, "update.banner_new_version", &[&version])
+                        };
+                        ui.label(RichText::new(headline).strong());
+                        if !self.update_downloading && !notes_preview.is_empty() {
+                            ui.label(
+                                RichText::new(truncate_line(&notes_preview, 64))
+                                    .small()
+                                    .weak(),
+                            );
+                        }
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                .small()
-                                .weak(),
-                        );
+                        if self.update_downloading {
+                            if ui.button(tr(lang, "action.view_progress")).clicked() {
+                                self.open_update_dialog();
+                            }
+                        } else if is_ready {
+                            let install_btn = egui::Button::new(
+                                RichText::new(tr(lang, "action.install_update"))
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(38, 128, 224));
+                            if ui
+                                .add_enabled(!self.update_install_pending, install_btn)
+                                .clicked()
+                            {
+                                self.open_update_dialog();
+                                self.request_install_update(ctx);
+                            }
+                            if ui.button(tr(lang, "action.skip_version")).clicked() {
+                                self.skip_current_update();
+                            }
+                        } else {
+                            let update_btn = egui::Button::new(
+                                RichText::new(tr(lang, "action.update_now"))
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(38, 128, 224));
+                            if ui.add(update_btn).clicked() {
+                                self.start_update_download();
+                            }
+                            if ui.button(tr(lang, "action.skip_version")).clicked() {
+                                self.skip_current_update();
+                            }
+                        }
                     });
                 });
-                ui.add_space(2.0);
-                let status_color = if self.update_candidate.is_some() {
-                    Color32::from_rgb(56, 178, 96)
-                } else {
-                    ui.visuals().weak_text_color()
-                };
-                ui.label(RichText::new(&self.update_status).small().color(status_color));
-
-                if let Some(dl) = &self.update_download {
-                    let frac = if dl.total_bytes > 0 {
-                        (dl.downloaded_bytes as f32 / dl.total_bytes as f32).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .desired_height(6.0)
-                            .animate(dl.is_verifying || dl.total_bytes == 0),
-                    );
-                }
-
-                if let Some(relay) = &self.update_relay_status {
-                    ui.label(RichText::new(relay).small().weak());
-                }
-
-                ui.add_space(4.0);
-                if let Some(cand) = &self.update_candidate {
-                    let can_install = !self.update_checking && !self.update_install_pending;
-                    let install_btn = egui::Button::new(
-                        RichText::new(tr(lang, "action.install_update"))
-                            .small()
-                            .color(Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(Color32::from_rgb(38, 128, 224));
-                    if ui
-                        .add_enabled(can_install, install_btn)
-                        .on_hover_text(&cand.manifest.release_notes)
-                        .clicked()
-                    {
-                        self.request_install_update(&ctx);
-                    }
-                    ui.add_space(2.0);
-                }
-
-                let check_label = if self.update_checking {
-                    tr(lang, "action.checking_update")
-                } else {
-                    tr(lang, "action.check_update")
-                };
-                let can_check = !self.update_checking
-                    && !self.update_install_pending
-                    && self.settings.network_mode != NetworkMode::Unconfigured;
-                if ui
-                    .add_enabled(
-                        can_check,
-                        egui::Button::new(RichText::new(check_label).small()),
-                    )
-                    .clicked()
-                {
-                    self.trigger_update_check(true);
-                }
             });
+        ui.add_space(8.0);
+    }
+
+    fn render_update_dialog(&mut self, ctx: &egui::Context) {
+        let Some(version) = self.active_new_version().map(|s| s.to_string()) else {
+            self.show_update_dialog = false;
+            return;
+        };
+        let lang = self.lang();
+        let is_ready = self.is_current_update_ready();
+        let title = if is_ready {
+            tr_fmt(lang, "update.dialog_title_ready", &[&version])
+        } else if self.update_downloading {
+            tr_fmt(lang, "update.dialog_title_downloading", &[&version])
+        } else {
+            tr_fmt(lang, "update.dialog_title_new", &[&version])
+        };
+        let notes = {
+            let raw = self.active_release_notes();
+            if raw.is_empty() {
+                tr(lang, "update.release_notes_empty")
+            } else {
+                raw.to_string()
+            }
+        };
+
+        let mut open = self.show_update_dialog;
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([440.0, 320.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!("v{} → v{}", env!("CARGO_PKG_VERSION"), version))
+                        .small()
+                        .weak(),
+                );
+                ui.add_space(8.0);
+
+                ui.label(RichText::new(tr(lang, "update.release_notes_title")).strong());
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(ui.visuals().faint_bg_color)
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        ui.visuals().widgets.noninteractive.bg_stroke.color,
+                    ))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .min_scrolled_height(96.0)
+                            .max_height(130.0)
+                            .show(ui, |ui| {
+                                ui.label(&notes);
+                            });
+                    });
+
+                ui.add_space(10.0);
+
+                if self.update_downloading {
+                    if let Some(dl) = &self.update_download {
+                        let frac = if dl.total_bytes > 0 {
+                            (dl.downloaded_bytes as f32 / dl.total_bytes as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        ui.horizontal(|ui| {
+                            let label = if dl.is_verifying {
+                                tr(lang, "update.status_verifying")
+                            } else {
+                                tr_fmt(
+                                    lang,
+                                    "update.status_downloading",
+                                    &[
+                                        &dl.version,
+                                        &format_bytes(dl.downloaded_bytes),
+                                        &format_bytes(dl.total_bytes),
+                                    ],
+                                )
+                            };
+                            ui.label(RichText::new(label).small());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:.0}%", frac * 100.0))
+                                            .small()
+                                            .strong(),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .desired_height(8.0)
+                                .animate(dl.is_verifying || dl.total_bytes == 0),
+                        );
+                    } else {
+                        ui.add(egui::ProgressBar::new(0.25).desired_height(8.0).animate(true));
+                    }
+                } else if self.update_install_pending {
+                    ui.label(
+                        RichText::new(tr(lang, "update.status_waiting_idle"))
+                            .color(Color32::from_rgb(76, 158, 255)),
+                    );
+                } else if is_ready {
+                    ui.label(
+                        RichText::new(tr(lang, "update.ready_detail"))
+                            .color(Color32::from_rgb(56, 178, 96)),
+                    );
+                } else if let Some(err) = &self.update_download_error {
+                    ui.label(RichText::new(err).color(Color32::from_rgb(225, 76, 76)).small());
+                }
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    if self.update_downloading {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let bg_btn = egui::Button::new(
+                                RichText::new(tr(lang, "action.background_download"))
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(38, 128, 224));
+                            if ui.add(bg_btn).clicked() {
+                                self.move_update_download_to_background();
+                            }
+                        });
+                    } else if is_ready {
+                        if ui.button(tr(lang, "action.later")).clicked() {
+                            self.show_update_dialog = false;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let install_btn = egui::Button::new(
+                                RichText::new(tr(lang, "action.install_update"))
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(38, 128, 224));
+                            if ui
+                                .add_enabled(!self.update_install_pending, install_btn)
+                                .clicked()
+                            {
+                                self.request_install_update(ctx);
+                            }
+                        });
+                    } else if self.update_download_error.is_some() {
+                        if ui.button(tr(lang, "action.close")).clicked() {
+                            self.show_update_dialog = false;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let retry_btn = egui::Button::new(
+                                RichText::new(tr(lang, "action.retry_download"))
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(38, 128, 224));
+                            if ui.add(retry_btn).clicked() {
+                                self.start_update_download();
+                            }
+                        });
+                    } else {
+                        if ui.button(tr(lang, "action.skip_version")).clicked() {
+                            self.skip_current_update();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let update_btn = egui::Button::new(
+                                RichText::new(tr(lang, "action.update_now"))
+                                    .color(Color32::WHITE)
+                                    .strong(),
+                            )
+                            .fill(Color32::from_rgb(38, 128, 224));
+                            if ui.add(update_btn).clicked() {
+                                self.start_update_download();
+                            }
+                            if ui.button(tr(lang, "action.close")).clicked() {
+                                self.show_update_dialog = false;
+                            }
+                        });
+                    }
+                });
+            });
+
+        if !open {
+            if self.update_downloading {
+                self.move_update_download_to_background();
+            } else {
+                self.show_update_dialog = false;
+            }
+        }
     }
 
     fn render_history_page(&mut self, ui: &mut egui::Ui) {
@@ -929,7 +1213,6 @@ impl ShanchuanApp {
                 ui.separator();
 
                 // 8. Application Updates
-                let ctx = ui.ctx().clone();
                 ui.label(RichText::new(tr(lang, "settings.section_update")).strong());
                 ui.label(
                     RichText::new(tr_fmt(
@@ -950,16 +1233,15 @@ impl ShanchuanApp {
                             .weak(),
                     );
                 }
-                if let Some(cand) = &self.update_candidate {
-                    if !cand.manifest.release_notes.trim().is_empty() {
-                        egui::Frame::new()
-                            .fill(ui.visuals().faint_bg_color)
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(egui::Margin::same(8))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(&cand.manifest.release_notes).small());
-                            });
-                    }
+                let notes_preview = self.active_release_notes().to_string();
+                if !notes_preview.is_empty() {
+                    egui::Frame::new()
+                        .fill(ui.visuals().faint_bg_color)
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(&notes_preview).small());
+                        });
                 }
                 ui.horizontal(|ui| {
                     let check_label = if self.update_checking {
@@ -970,6 +1252,7 @@ impl ShanchuanApp {
                     if ui
                         .add_enabled(
                             !self.update_checking
+                                && !self.update_downloading
                                 && !self.update_install_pending
                                 && self.settings.network_mode != NetworkMode::Unconfigured,
                             egui::Button::new(check_label),
@@ -978,21 +1261,15 @@ impl ShanchuanApp {
                     {
                         self.trigger_update_check(true);
                     }
-                    if self.update_candidate.is_some() {
-                        let install_btn = egui::Button::new(
-                            RichText::new(tr(lang, "action.install_update"))
+                    if self.has_new_version() {
+                        let view_btn = egui::Button::new(
+                            RichText::new(tr(lang, "action.view_update"))
                                 .color(Color32::WHITE)
                                 .strong(),
                         )
                         .fill(Color32::from_rgb(38, 128, 224));
-                        if ui
-                            .add_enabled(
-                                !self.update_checking && !self.update_install_pending,
-                                install_btn,
-                            )
-                            .clicked()
-                        {
-                            self.request_install_update(&ctx);
+                        if ui.add(view_btn).clicked() {
+                            self.open_update_dialog();
                         }
                     }
                 });

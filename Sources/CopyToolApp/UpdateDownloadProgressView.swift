@@ -123,3 +123,292 @@ struct UpdateStatusPanel: View {
             .accessibilityIdentifier("update-status-panel")
     }
 }
+
+/// Minimal bottom-left sidebar version footer: displays only the current version when up to date,
+/// and adds a green indicator dot when a newer verified version is available.
+struct SidebarVersionFooter: View {
+    @ObservedObject private var appLanguage = AppLanguageStore.shared
+    @ObservedObject var updates: UpdateCoordinator
+    var enabled = true
+
+    var body: some View {
+        let _ = appLanguage.language
+        let versionLabel = L10n.format("当前版本 %@", "v" + updates.displayedVersion)
+        if updates.hasNewVersion && enabled, let newVer = updates.activeNewVersion {
+            Button {
+                updates.openUpdateModal()
+            } label: {
+                HStack(spacing: 6) {
+                    Text(versionLabel)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 8, height: 8)
+                        .accessibilityIdentifier("update-green-dot")
+                    if updates.isDownloadingUpdate && updates.isBackgroundDownloading,
+                       let progress = updates.downloadProgress {
+                        Text(progress.percentage)
+                            .font(.caption2)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 4)
+                .padding(.horizontal, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(L10n.format("发现新版本 %@（点击查看）", "v" + newVer))
+            .accessibilityIdentifier("sidebar-version-footer")
+        } else {
+            HStack(spacing: 6) {
+                Text(versionLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 4)
+            .padding(.horizontal, 6)
+            .accessibilityIdentifier("sidebar-version-footer")
+        }
+    }
+}
+
+/// Top window banner shown when a new version is available and not skipped.
+struct UpdateAvailableBanner: View {
+    @ObservedObject private var appLanguage = AppLanguageStore.shared
+    @ObservedObject var updates: UpdateCoordinator
+    var enabled = true
+
+    var body: some View {
+        let _ = appLanguage.language
+        if enabled && updates.shouldShowTopBanner, let version = updates.activeNewVersion {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 2) {
+                    if updates.isDownloadingUpdate {
+                        let pct = updates.downloadProgress?.percentage ?? "0%"
+                        Text(L10n.format("正在后台下载新版本 %@（%@）", "v" + version, pct))
+                            .font(.callout).fontWeight(.medium)
+                    } else if updates.canInstall && updates.candidateVersion == version {
+                        Text(L10n.format("新版本 %@ 已下载完成", "v" + version))
+                            .font(.callout).fontWeight(.medium)
+                    } else {
+                        Text(L10n.format("发现新版本 %@", "v" + version))
+                            .font(.callout).fontWeight(.medium)
+                    }
+                    if let firstLine = updates.activeReleaseNotes.split(whereSeparator: \.isNewline).first,
+                       !firstLine.isEmpty, !updates.isDownloadingUpdate {
+                        Text(String(firstLine))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 8)
+                if updates.isDownloadingUpdate {
+                    Button(L10n.text("查看进度")) {
+                        updates.openUpdateModal()
+                    }
+                    .controlSize(.small)
+                    .accessibilityIdentifier("update-banner-view-progress")
+                } else if updates.canInstall && updates.candidateVersion == version {
+                    Button(L10n.text("跳过此版本")) {
+                        updates.skipCurrentUpdate()
+                    }
+                    .controlSize(.small)
+                    .accessibilityIdentifier("update-banner-skip")
+                    Button(L10n.text("更新并重启")) {
+                        updates.openUpdateModal()
+                        updates.requestInstall()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(updates.waitingForInstallation)
+                    .accessibilityIdentifier("update-banner-install")
+                } else {
+                    Button(L10n.text("跳过此版本")) {
+                        updates.skipCurrentUpdate()
+                    }
+                    .controlSize(.small)
+                    .accessibilityIdentifier("update-banner-skip")
+                    Button(L10n.text("更新")) {
+                        updates.startUpdateDownload()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("update-banner-update")
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(Color.green.opacity(0.11))
+            .overlay(alignment: .bottom) { Divider() }
+            .accessibilityIdentifier("update-top-banner")
+        }
+    }
+}
+
+/// Modal dialog showing release notes, live download/verification progress, "后台下载", and "更新并重启".
+struct UpdateProgressSheet: View {
+    @ObservedObject private var appLanguage = AppLanguageStore.shared
+    @ObservedObject var updates: UpdateCoordinator
+
+    private var version: String { updates.activeNewVersion ?? "" }
+    private var isReady: Bool {
+        updates.canInstall && updates.candidateVersion == version && !updates.isDownloadingUpdate
+    }
+    private var notesText: String {
+        let trimmed = updates.activeReleaseNotes
+        return trimmed.isEmpty ? L10n.text("暂无更新说明，包含功能优化与问题修复。") : trimmed
+    }
+
+    var body: some View {
+        let _ = appLanguage.language
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: isReady ? "checkmark.circle.fill" : "arrow.down.circle.fill")
+                    .font(.system(size: 26))
+                    .foregroundStyle(isReady ? Color.green : Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(
+                        isReady
+                            ? L10n.format("新版本 %@ 已就绪", "v" + version)
+                            : updates.isDownloadingUpdate
+                                ? L10n.format("正在下载新版本 %@", "v" + version)
+                                : L10n.format("发现新版本 %@", "v" + version)
+                    )
+                    .font(.headline)
+                    Text("v\(updates.displayedVersion) → v\(version)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L10n.text("本次更新内容"))
+                    .font(.subheadline)
+                    .fontWeight(.medium)
+                ScrollView {
+                    Text(notesText)
+                        .font(.callout)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                }
+                .frame(minHeight: 96, maxHeight: 160)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+                }
+            }
+
+            if updates.isDownloadingUpdate {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let progress = updates.downloadProgress {
+                        HStack {
+                            Text(progress.isVerifying
+                                 ? L10n.text("正在校验更新签名与完整性…")
+                                 : L10n.format("正在下载新版本 %@", "v" + progress.version))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(progress.percentage)
+                                .font(.caption)
+                                .fontWeight(.semibold)
+                                .monospacedDigit()
+                        }
+                        ProgressView(value: progress.fraction)
+                            .progressViewStyle(.linear)
+                        Text(progress.amount)
+                            .font(.caption2)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ProgressView()
+                            .progressViewStyle(.linear)
+                    }
+                }
+            } else if updates.waitingForInstallation {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(L10n.text("已确认，等待当前传输完成后更新并重启…"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            } else if isReady {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.shield.fill")
+                        .foregroundStyle(.green)
+                    Text(L10n.text("下载与安全校验已完成，点击「更新并重启」立即安装。"))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            } else if let failure = updates.downloadFailureMessage {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(failure)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+
+            Divider()
+
+            HStack {
+                if updates.isDownloadingUpdate {
+                    Spacer()
+                    Button(L10n.text("后台下载")) {
+                        updates.moveDownloadToBackground()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("update-dialog-background")
+                } else if isReady {
+                    Button(L10n.text("稍后")) {
+                        updates.isUpdateDialogPresented = false
+                    }
+                    Spacer()
+                    Button(L10n.text("更新并重启")) {
+                        updates.requestInstall()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(updates.waitingForInstallation)
+                    .accessibilityIdentifier("update-dialog-install-restart")
+                } else if updates.downloadFailureMessage != nil {
+                    Button(L10n.text("关闭")) {
+                        updates.isUpdateDialogPresented = false
+                    }
+                    Spacer()
+                    Button(L10n.text("重试下载")) {
+                        updates.startUpdateDownload()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("update-dialog-retry")
+                } else {
+                    Button(L10n.text("跳过此版本")) {
+                        updates.skipCurrentUpdate()
+                    }
+                    Spacer()
+                    Button(L10n.text("关闭")) {
+                        updates.isUpdateDialogPresented = false
+                    }
+                    Button(L10n.text("更新")) {
+                        updates.startUpdateDownload()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("update-dialog-start")
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+        .accessibilityIdentifier("update-progress-sheet")
+    }
+}

@@ -24,11 +24,21 @@ struct UpdatePersistentState: Codable {
     var schedule = UpdateCheckSchedule()
     var candidateVersion: String?
     var candidateIdentity: String?
+    var discoveredVersion: String?
+    var discoveredIdentity: String?
+    var skippedVersion: String?
     var highestVersion: String?
     var relayed: [String] = []
     var relayRetryAfter: Date?
     var relayFailures = 0
     var lastCheckCompletedAt: Date?
+}
+
+struct DiscoveredUpdate: Equatable, Sendable {
+    let version: String
+    let identity: String
+    let releaseNotes: String
+    let totalBytes: Int64
 }
 
 enum UpdateHTTPFailure: LocalizedError {
@@ -65,8 +75,14 @@ private struct GitHubLatestRelease: Decodable {
         set { relayStatusSource = .verbatim(newValue) }
     }
     @Published private(set) var candidateVersion: String?
+    @Published private(set) var availableUpdate: DiscoveredUpdate?
+    @Published private(set) var skippedVersion: String?
     @Published private(set) var releaseNotes = ""
     @Published private(set) var isChecking = false
+    @Published private(set) var isDownloadingUpdate = false
+    @Published private(set) var isBackgroundDownloading = false
+    @Published var isUpdateDialogPresented = false
+    @Published private(set) var downloadFailureMessage: String?
     @Published private(set) var hasCheckFailed = false
     @Published private(set) var downloadProgress: UpdateDownloadProgress?
     @Published private(set) var isRelaying = false
@@ -94,6 +110,9 @@ private struct GitHubLatestRelease: Decodable {
     private let channel: UpdateChannel
     private var state: UpdatePersistentState
     private var release: VerifiedRelease?
+    private var discoveredRelease: (verified: VerifiedRelease, manifestBytes: Data, signatureBytes: Data)?
+    private var downloadTask: Task<Void, Never>?
+    private let autoDownloadMacAssets: Bool
     private var timer: Timer?
     private var wakeObserver: NSObjectProtocol?
     private var enabled = false
@@ -109,6 +128,7 @@ private struct GitHubLatestRelease: Decodable {
 
     init(root: URL? = nil, currentVersion: String? = nil, publicKey: String? = nil, session: URLSession? = nil,
          channel: UpdateChannel = .production,
+         autoDownloadMacAssets: Bool = true,
          dataLoader: (@Sendable (URL, Int64) async throws -> Data)? = nil,
          assetDownloader: (@Sendable (URL, Int64, @escaping @Sendable (Int64) -> Void) async throws -> URL)? = nil,
          upload: (@Sendable (URL, String, FTPSettings) async throws -> Void)? = nil) {
@@ -116,12 +136,14 @@ private struct GitHubLatestRelease: Decodable {
             .appendingPathComponent("CopyToolIndependent")).appendingPathComponent("Updates", isDirectory: true)
         self.currentVersion = currentVersion ?? Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
         self.channel = channel
+        self.autoDownloadMacAssets = autoDownloadMacAssets
         self.publicKey = publicKey ?? Bundle.main.url(forResource: "update-public-key", withExtension: "pem").flatMap { try? String(contentsOf: $0, encoding: .utf8) }
         self.session = session ?? URLSession(configuration: .ephemeral)
         self.dataLoader = dataLoader; self.assetDownloader = assetDownloader; self.testUpload = upload
         state = (try? Data(contentsOf: self.root.appendingPathComponent("state.json")))
             .flatMap { try? JSONDecoder().decode(UpdatePersistentState.self, from: $0) } ?? UpdatePersistentState()
         lastCheckCompletedAt = state.lastCheckCompletedAt
+        skippedVersion = state.skippedVersion
         candidateVersion = nil
         if self.publicKey == nil { statusSource = L10n.snapshot("此构建未配置更新验签公钥") }
         if channel.isTest { relayStatusSource = L10n.snapshot("独立测试通道：仅更新测试应用，不转发 FTP") }
@@ -130,13 +152,27 @@ private struct GitHubLatestRelease: Decodable {
     deinit {
         timer?.invalidate()
         if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        downloadTask?.cancel()
         relayTask?.cancel()
     }
     var displayedVersion: String { currentVersion == "0.0.0" ? L10n.text("开发构建") : currentVersion }
-    var canInstall: Bool { candidateVersion != nil && !isChecking && !waitingForInstallation }
-    var checkButtonTitle: String { isChecking ? L10n.text(downloadProgress == nil ? "检查中…" : "下载中…") : L10n.text("检查更新") }
-    var canCheck: Bool { !isChecking && !waitingForInstallation && publicKey != nil && channel.configurationError == nil }
-    var isBusy: Bool { isRelaying || waitingForInstallation }
+    var hasNewVersion: Bool { availableUpdate != nil || candidateVersion != nil }
+    var activeNewVersion: String? { availableUpdate?.version ?? candidateVersion }
+    var activeReleaseNotes: String {
+        let notes = availableUpdate?.releaseNotes ?? releaseNotes
+        return notes.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    var isCurrentUpdateSkipped: Bool {
+        guard let version = activeNewVersion else { return false }
+        return skippedVersion == version
+    }
+    var shouldShowTopBanner: Bool {
+        hasNewVersion && !isUpdateDialogPresented && !isCurrentUpdateSkipped
+    }
+    var canInstall: Bool { candidateVersion != nil && !isChecking && !isDownloadingUpdate && !waitingForInstallation }
+    var checkButtonTitle: String { (isChecking || isDownloadingUpdate) ? L10n.text(downloadProgress == nil ? "检查中…" : "下载中…") : L10n.text("检查更新") }
+    var canCheck: Bool { !isChecking && !isDownloadingUpdate && !waitingForInstallation && publicKey != nil && channel.configurationError == nil }
+    var isBusy: Bool { isRelaying || isDownloadingUpdate || waitingForInstallation }
 
     func start() {
         guard !started else { return }; started = true
@@ -181,23 +217,106 @@ private struct GitHubLatestRelease: Decodable {
         try JSONEncoder().encode(state).write(to: file, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
+    func skipCurrentUpdate() {
+        guard let version = activeNewVersion else { return }
+        skippedVersion = version
+        state.skippedVersion = version
+        isUpdateDialogPresented = false
+        isBackgroundDownloading = false
+        try? save()
+    }
+
+    func openUpdateModal() {
+        guard hasNewVersion else { return }
+        isBackgroundDownloading = false
+        isUpdateDialogPresented = true
+    }
+
+    func moveDownloadToBackground() {
+        isUpdateDialogPresented = false
+        if isDownloadingUpdate {
+            isBackgroundDownloading = true
+        }
+    }
+
+    func startUpdateDownload() {
+        guard let targetVersion = activeNewVersion else { return }
+        if skippedVersion == targetVersion {
+            skippedVersion = nil
+            state.skippedVersion = nil
+            try? save()
+        }
+        downloadFailureMessage = nil
+        isBackgroundDownloading = false
+        isUpdateDialogPresented = true
+        if canInstall && candidateVersion == targetVersion {
+            return
+        }
+        if isDownloadingUpdate {
+            return
+        }
+        downloadTask = Task { await performDownloadOfDiscoveredUpdate() }
+    }
+
+    func startUpdateDownloadAndWait() async {
+        guard let targetVersion = activeNewVersion else { return }
+        if skippedVersion == targetVersion {
+            skippedVersion = nil
+            state.skippedVersion = nil
+            try? save()
+        }
+        downloadFailureMessage = nil
+        isBackgroundDownloading = false
+        isUpdateDialogPresented = true
+        if canInstall && candidateVersion == targetVersion {
+            return
+        }
+        await performDownloadOfDiscoveredUpdate()
+    }
+
     private func restoreCandidate() {
-        guard let version = state.candidateVersion, let identity = state.candidateIdentity, let publicKey else { return }
-        do {
-            let directory = cacheDirectory(version: version, identity: identity)
-            let verified = try UpdateVerifier.verify(manifest: Data(contentsOf: directory.appendingPathComponent("update-manifest.json")),
-                signature: Data(contentsOf: directory.appendingPathComponent("update-manifest.sig")), publicKeyPEM: publicKey,
-                expectedChannel: channel.expectedManifestChannel)
-            try channel.validateManifestVersion(verified.manifest.version)
-            guard verified.identity == identity, verified.manifest.version == version else { return }
-            let target = try ReleaseVersion(version)
-            guard target >= (try ReleaseVersion(currentVersion)) else { return }
-            if let highest = state.highestVersion, target < (try ReleaseVersion(highest)) { return }
-            for asset in selectedAssets(verified) { try UpdateVerifier.verify(file: directory.appendingPathComponent(asset.name), asset: asset) }
-            if channel.requiresWindowsAssets { try UpdateVerifier.verifyWindowsFeed(verified, directory: directory) }
-            release = verified
-            showCandidate(verified)
-        } catch { statusSource = L10n.snapshot("上次更新缓存需要重新下载") }
+        guard let publicKey else { return }
+        if let version = state.candidateVersion, let identity = state.candidateIdentity {
+            do {
+                let directory = cacheDirectory(version: version, identity: identity)
+                let manifestBytes = try Data(contentsOf: directory.appendingPathComponent("update-manifest.json"))
+                let signatureBytes = try Data(contentsOf: directory.appendingPathComponent("update-manifest.sig"))
+                let verified = try UpdateVerifier.verify(manifest: manifestBytes,
+                    signature: signatureBytes, publicKeyPEM: publicKey,
+                    expectedChannel: channel.expectedManifestChannel)
+                try channel.validateManifestVersion(verified.manifest.version)
+                guard verified.identity == identity, verified.manifest.version == version else { return }
+                let target = try ReleaseVersion(version)
+                guard target >= (try ReleaseVersion(currentVersion)) else { return }
+                if let highest = state.highestVersion, target < (try ReleaseVersion(highest)) { return }
+                for asset in selectedMacAssets(verified) { try UpdateVerifier.verify(file: directory.appendingPathComponent(asset.name), asset: asset) }
+                if autoDownloadMacAssets {
+                    for asset in selectedAssets(verified) { try UpdateVerifier.verify(file: directory.appendingPathComponent(asset.name), asset: asset) }
+                    if channel.requiresWindowsAssets { try UpdateVerifier.verifyWindowsFeed(verified, directory: directory) }
+                }
+                release = verified
+                discoveredRelease = (verified, manifestBytes, signatureBytes)
+                showCandidate(verified)
+                return
+            } catch { statusSource = L10n.snapshot("上次更新缓存需要重新下载") }
+        }
+        if let version = state.discoveredVersion, let identity = state.discoveredIdentity {
+            do {
+                let directory = cacheDirectory(version: version, identity: identity)
+                let manifestBytes = try Data(contentsOf: directory.appendingPathComponent("update-manifest.json"))
+                let signatureBytes = try Data(contentsOf: directory.appendingPathComponent("update-manifest.sig"))
+                let verified = try UpdateVerifier.verify(manifest: manifestBytes,
+                    signature: signatureBytes, publicKeyPEM: publicKey,
+                    expectedChannel: channel.expectedManifestChannel)
+                try channel.validateManifestVersion(verified.manifest.version)
+                guard verified.identity == identity, verified.manifest.version == version else { return }
+                let target = try ReleaseVersion(version)
+                guard target > (try ReleaseVersion(currentVersion)) else { return }
+                if let highest = state.highestVersion, target < (try ReleaseVersion(highest)) { return }
+                discoveredRelease = (verified, manifestBytes, signatureBytes)
+                setAvailableUpdate(verified)
+            } catch {}
+        }
     }
     private func selectedAssets(_ release: VerifiedRelease) -> [ReleaseAsset] {
         release.manifest.assets.filter {
@@ -205,16 +324,53 @@ private struct GitHubLatestRelease: Decodable {
             ($0.platform == "macos" && $0.arch == "arm64" && ["sparkle-zip", "appcast"].contains($0.kind))
         }
     }
+    private func selectedMacAssets(_ release: VerifiedRelease) -> [ReleaseAsset] {
+        release.manifest.assets.filter {
+            $0.platform == "macos" && $0.arch == "arm64" && ["sparkle-zip", "appcast"].contains($0.kind)
+        }
+    }
+    private func selectedWindowsAssets(_ release: VerifiedRelease) -> [ReleaseAsset] {
+        guard channel.requiresWindowsAssets else { return [] }
+        return release.manifest.assets.filter {
+            $0.platform == "windows" && $0.arch == "x64" && ["velopack-full", "velopack-feed", "rust-zip"].contains($0.kind)
+        }
+    }
     private func cacheDirectory(version: String, identity: String) -> URL {
         root.appendingPathComponent("cache", isDirectory: true).appendingPathComponent(version, isDirectory: true).appendingPathComponent(identity, isDirectory: true)
+    }
+    private func setAvailableUpdate(_ verified: VerifiedRelease) {
+        if let current = try? ReleaseVersion(currentVersion), let latest = try? ReleaseVersion(verified.manifest.version), latest > current,
+           verified.manifest.asset(platform: "macos", arch: "arm64", kind: "sparkle-zip") != nil,
+           verified.manifest.asset(platform: "macos", arch: "arm64", kind: "appcast") != nil {
+            let macTotal = selectedMacAssets(verified).reduce(Int64(0)) { $0 + $1.size }
+            availableUpdate = DiscoveredUpdate(
+                version: verified.manifest.version,
+                identity: verified.identity,
+                releaseNotes: verified.manifest.releaseNotes,
+                totalBytes: macTotal
+            )
+            releaseNotes = verified.manifest.releaseNotes
+            if candidateVersion != verified.manifest.version {
+                statusSource = L10n.snapshotFormat("发现新版本 %@", String(describing: verified.manifest.version))
+            }
+        } else {
+            availableUpdate = nil
+        }
     }
     private func showCandidate(_ verified: VerifiedRelease) {
         if let current = try? ReleaseVersion(currentVersion), let latest = try? ReleaseVersion(verified.manifest.version), latest > current,
            verified.manifest.asset(platform: "macos", arch: "arm64", kind: "sparkle-zip") != nil,
            verified.manifest.asset(platform: "macos", arch: "arm64", kind: "appcast") != nil {
+            let macTotal = selectedMacAssets(verified).reduce(Int64(0)) { $0 + $1.size }
+            availableUpdate = DiscoveredUpdate(
+                version: verified.manifest.version,
+                identity: verified.identity,
+                releaseNotes: verified.manifest.releaseNotes,
+                totalBytes: macTotal
+            )
             candidateVersion = verified.manifest.version; releaseNotes = verified.manifest.releaseNotes
             statusSource = L10n.snapshotFormat("新版本 %@ 已下载，可安装", String(describing: verified.manifest.version))
-        } else { candidateVersion = nil; statusSource = L10n.snapshot("当前已是最新版本") }
+        } else { availableUpdate = nil; candidateVersion = nil; statusSource = L10n.snapshot("当前已是最新版本") }
     }
     private func performCheck(manual: Bool = false) async {
         guard !isChecking, !waitingForInstallation, let publicKey, channel.configurationError == nil else { return }
@@ -261,50 +417,58 @@ private struct GitHubLatestRelease: Decodable {
             }
             let directory = cacheDirectory(version: version, identity: verified.identity)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let assets = selectedAssets(verified)
-            let totalBytes = assets.reduce(Int64(0)) { $0 + $1.size }
-            var completedBytes: Int64 = 0
-            for asset in assets {
-                let destination = directory.appendingPathComponent(asset.name)
-                statusSource = L10n.snapshotFormat("正在校验更新：%@", asset.name)
-                downloadProgress = UpdateDownloadProgress(version: version, assetName: asset.name,
-                    downloadedBytes: completedBytes, totalBytes: totalBytes, isVerifying: true)
-                if (try? await Self.verifyAsset(destination, asset: asset)) != nil {
-                    completedBytes += asset.size
-                    downloadProgress = UpdateDownloadProgress(version: version, assetName: asset.name,
-                        downloadedBytes: completedBytes, totalBytes: totalBytes, isVerifying: true)
-                    continue
+            try bytes.write(to: directory.appendingPathComponent("update-manifest.json"), options: .atomic)
+            try signature.write(to: directory.appendingPathComponent("update-manifest.sig"), options: .atomic)
+            discoveredRelease = (verified, bytes, signature)
+            state.discoveredVersion = version
+            state.discoveredIdentity = verified.identity
+
+            let macAlreadyCached: Bool = {
+                for asset in selectedMacAssets(verified) {
+                    if (try? UpdateVerifier.verify(file: directory.appendingPathComponent(asset.name), asset: asset)) == nil {
+                        return false
+                    }
                 }
-                statusSource = L10n.snapshotFormat("正在下载更新：%@", String(describing: asset.name))
-                downloadProgress = UpdateDownloadProgress(version: version, assetName: asset.name,
-                    downloadedBytes: completedBytes, totalBytes: totalBytes, isVerifying: false)
-                let id = UUID(), finished = completedBytes
-                progressID = id
-                let temporary = try await download(base.appendingPathComponent(asset.name), maximum: asset.size,
-                    progress: { [weak self] received in
-                        Task { @MainActor in
-                            guard let self, self.progressID == id else { return }
-                            let count = max(self.downloadProgress?.downloadedBytes ?? finished,
-                                            finished + min(asset.size, max(0, received)))
-                            self.downloadProgress = UpdateDownloadProgress(version: version, assetName: asset.name,
-                                downloadedBytes: count, totalBytes: totalBytes, isVerifying: false)
-                        }
-                    })
-                progressID = nil
-                defer { try? FileManager.default.removeItem(at: temporary) }
-                statusSource = L10n.snapshotFormat("正在校验更新：%@", asset.name)
-                downloadProgress = UpdateDownloadProgress(version: version, assetName: asset.name,
-                    downloadedBytes: completedBytes + asset.size, totalBytes: totalBytes, isVerifying: true)
-                try await Self.verifyAsset(temporary, asset: asset)
-                if FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.removeItem(at: destination) }
-                try FileManager.default.moveItem(at: temporary, to: destination)
-                completedBytes += asset.size
+                return true
+            }()
+
+            let current = try ReleaseVersion(currentVersion)
+            if !autoDownloadMacAssets && latest == current {
+                availableUpdate = nil
+                candidateVersion = nil
+                statusSource = L10n.snapshot("当前已是最新版本")
+                state.schedule.succeeded(at: Date()); try save()
+                if channel.allowsRelay {
+                    Task { await self.downloadWindowsAssetsForRelay(verified: verified, base: base, directory: directory) }
+                }
+                return
             }
+
+            if !autoDownloadMacAssets && latest > current && !macAlreadyCached {
+                // Two-stage GUI flow: announce the verified new version immediately (green dot + top banner)
+                // and download the macOS archive only after the user clicks "更新".
+                setAvailableUpdate(verified)
+                if manual && state.skippedVersion == version {
+                    skippedVersion = nil
+                    state.skippedVersion = nil
+                }
+                state.schedule.succeeded(at: Date()); try save()
+                if !manual { emitLog(L10n.snapshotFormat("发现新版本 %@", String(describing: version)), false) }
+                if channel.allowsRelay {
+                    Task { await self.downloadWindowsAssetsForRelay(verified: verified, base: base, directory: directory) }
+                }
+                return
+            }
+
+            let assets = selectedAssets(verified)
+            try await downloadAndVerifyAssets(assets, verified: verified, base: base, directory: directory, reportProgress: true)
             if channel.requiresWindowsAssets {
                 try await Task.detached(priority: .utility) { try UpdateVerifier.verifyWindowsFeed(verified, directory: directory) }.value
             }
-            try bytes.write(to: directory.appendingPathComponent("update-manifest.json"), options: .atomic)
-            try signature.write(to: directory.appendingPathComponent("update-manifest.sig"), options: .atomic)
+            if manual && state.skippedVersion == version {
+                skippedVersion = nil
+                state.skippedVersion = nil
+            }
             release = verified; state.candidateVersion = version; state.candidateIdentity = verified.identity; state.highestVersion = version
             state.schedule.succeeded(at: Date()); try save()
             showCandidate(verified)
@@ -315,6 +479,113 @@ private struct GitHubLatestRelease: Decodable {
             statusSource = L10n.snapshotCompose("检查或下载更新失败：%@", .snapshot(failureMessage(error)))
             state.schedule.failed(at: Date()); try? save()
             if !manual { emitLog(statusSource, true) }
+        }
+    }
+
+    private func downloadAndVerifyAssets(
+        _ assets: [ReleaseAsset],
+        verified: VerifiedRelease,
+        base: URL,
+        directory: URL,
+        reportProgress: Bool
+    ) async throws {
+        let version = verified.manifest.version
+        let totalBytes = assets.reduce(Int64(0)) { $0 + $1.size }
+        var completedBytes: Int64 = 0
+        for asset in assets {
+            let destination = directory.appendingPathComponent(asset.name)
+            if reportProgress {
+                statusSource = L10n.snapshotFormat("正在校验更新：%@", asset.name)
+                downloadProgress = UpdateDownloadProgress(version: version, assetName: asset.name,
+                    downloadedBytes: completedBytes, totalBytes: totalBytes, isVerifying: true)
+            }
+            if (try? await Self.verifyAsset(destination, asset: asset)) != nil {
+                completedBytes += asset.size
+                if reportProgress {
+                    downloadProgress = UpdateDownloadProgress(version: version, assetName: asset.name,
+                        downloadedBytes: completedBytes, totalBytes: totalBytes, isVerifying: true)
+                }
+                continue
+            }
+            if reportProgress {
+                statusSource = L10n.snapshotFormat("正在下载更新：%@", String(describing: asset.name))
+                downloadProgress = UpdateDownloadProgress(version: version, assetName: asset.name,
+                    downloadedBytes: completedBytes, totalBytes: totalBytes, isVerifying: false)
+            }
+            let id = UUID(), finished = completedBytes
+            if reportProgress { progressID = id }
+            let temporary = try await download(base.appendingPathComponent(asset.name), maximum: asset.size,
+                progress: { [weak self] received in
+                    guard reportProgress else { return }
+                    Task { @MainActor in
+                        guard let self, self.progressID == id else { return }
+                        let count = max(self.downloadProgress?.downloadedBytes ?? finished,
+                                        finished + min(asset.size, max(0, received)))
+                        self.downloadProgress = UpdateDownloadProgress(version: version, assetName: asset.name,
+                            downloadedBytes: count, totalBytes: totalBytes, isVerifying: false)
+                    }
+                })
+            if reportProgress { progressID = nil }
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            if reportProgress {
+                statusSource = L10n.snapshotFormat("正在校验更新：%@", asset.name)
+                downloadProgress = UpdateDownloadProgress(version: version, assetName: asset.name,
+                    downloadedBytes: completedBytes + asset.size, totalBytes: totalBytes, isVerifying: true)
+            }
+            try await Self.verifyAsset(temporary, asset: asset)
+            if FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.removeItem(at: destination) }
+            try FileManager.default.moveItem(at: temporary, to: destination)
+            completedBytes += asset.size
+        }
+    }
+
+    private func downloadWindowsAssetsForRelay(verified: VerifiedRelease, base: URL, directory: URL) async {
+        let winAssets = selectedWindowsAssets(verified)
+        guard !winAssets.isEmpty else { return }
+        do {
+            try await downloadAndVerifyAssets(winAssets, verified: verified, base: base, directory: directory, reportProgress: false)
+            try await Task.detached(priority: .utility) { try UpdateVerifier.verifyWindowsFeed(verified, directory: directory) }.value
+            if release == nil { release = verified }
+            beginRelay()
+        } catch {}
+    }
+
+    private func performDownloadOfDiscoveredUpdate() async {
+        guard !isDownloadingUpdate, !waitingForInstallation, let discovered = discoveredRelease else { return }
+        let verified = discovered.verified
+        let version = verified.manifest.version
+        isDownloadingUpdate = true
+        downloadFailureMessage = nil
+        defer {
+            progressID = nil
+            downloadProgress = nil
+            isDownloadingUpdate = false
+            downloadTask = nil
+        }
+        do {
+            let directory = cacheDirectory(version: version, identity: verified.identity)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let base = channel.assetBase(version: version)
+            let macAssets = selectedMacAssets(verified)
+            try await downloadAndVerifyAssets(macAssets, verified: verified, base: base, directory: directory, reportProgress: true)
+            try discovered.manifestBytes.write(to: directory.appendingPathComponent("update-manifest.json"), options: .atomic)
+            try discovered.signatureBytes.write(to: directory.appendingPathComponent("update-manifest.sig"), options: .atomic)
+            release = verified
+            state.candidateVersion = version
+            state.candidateIdentity = verified.identity
+            state.highestVersion = version
+            try save()
+            showCandidate(verified)
+            isBackgroundDownloading = false
+            emitLog(L10n.snapshotFormat("已验证发行版 %@，更新已缓存", String(describing: version)), false)
+            if channel.allowsRelay {
+                Task { await self.downloadWindowsAssetsForRelay(verified: verified, base: base, directory: directory) }
+            }
+        } catch {
+            let msg = failureMessage(error).rendered
+            downloadFailureMessage = msg
+            statusSource = L10n.snapshotCompose("检查或下载更新失败：%@", .snapshot(failureMessage(error)))
+            emitLog(statusSource, true)
         }
     }
     private nonisolated static func verifyAsset(_ file: URL, asset: ReleaseAsset) async throws {
@@ -458,12 +729,12 @@ private struct GitHubLatestRelease: Decodable {
         // verified version and identity, never for a later discovered release.
         guard canInstall, let version = candidateVersion, let verified = release,
               verified.manifest.version == version else { return }
-        waitingForInstallation = true; statusSource = L10n.snapshot("已确认，等待传输完成后更新")
+        waitingForInstallation = true; statusSource = L10n.snapshot("已确认，等待当前传输完成后更新并重启…")
         Task {
             while businessIsBusy() || isRelaying || isChecking { try? await Task.sleep(nanoseconds: 500_000_000) }
             do {
                 let directory = cacheDirectory(version: version, identity: verified.identity)
-                for asset in selectedAssets(verified) { try await Self.verifyAsset(directory.appendingPathComponent(asset.name), asset: asset) }
+                for asset in selectedMacAssets(verified) { try await Self.verifyAsset(directory.appendingPathComponent(asset.name), asset: asset) }
                 // Transfers may have started while checksums ran off the UI thread.
                 while businessIsBusy() || isRelaying || isChecking { try await Task.sleep(nanoseconds: 500_000_000) }
                 installationMayBegin?()

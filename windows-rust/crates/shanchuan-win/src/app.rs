@@ -24,9 +24,9 @@ use shanchuan_core::transfer::{
     validate_transfer_credentials, FtpTransferService, TransferRoute,
 };
 use shanchuan_core::updater::{
-    apply_verified_update_to_exe, check_external_github_update, receive_internal_update,
-    relay_update_to_ftp, UpdateDownloadProgress, UpdateManifestVerifier, UpdateStore,
-    VerifiedRustUpdate,
+    apply_verified_update_to_exe, discover_external_github_update, discover_internal_update,
+    download_discovered_update, relay_update_to_ftp, DiscoveredRustUpdate, UpdateDownloadProgress,
+    UpdateManifestVerifier, UpdateStore, VerifiedRustUpdate,
 };
 use uuid::Uuid;
 
@@ -102,10 +102,16 @@ pub enum WorkerEvent {
     UpdateCheckDone {
         manual: bool,
         mode: NetworkMode,
+        discovered: Option<Box<DiscoveredRustUpdate>>,
         candidate: Option<Box<VerifiedRustUpdate>>,
         relayed_version: Option<String>,
         relay_error: Option<String>,
         check_error: Option<String>,
+    },
+    UpdateDownloadDone {
+        result: Result<Box<VerifiedRustUpdate>, String>,
+        relayed_version: Option<String>,
+        relay_error: Option<String>,
     },
     ClipboardCaptured(Option<ClipboardContent>),
 }
@@ -183,11 +189,17 @@ pub struct ShanchuanApp {
     receive_consecutive_failures: u32,
     last_receive_error_logged: Option<(String, Instant)>,
 
-    // Signed auto-update state (intranet FTP read-only / external GitHub + relay)
+    // Signed auto-update state (two-stage discovery -> user-triggered download -> install & restart)
     update_store: UpdateStore,
     pub update_checking: bool,
+    pub update_downloading: bool,
+    pub update_background_download: bool,
+    pub show_update_dialog: bool,
+    pub update_discovered: Option<DiscoveredRustUpdate>,
     pub update_candidate: Option<VerifiedRustUpdate>,
+    pub update_skipped_version: Option<String>,
     pub update_download: Option<UpdateDownloadProgress>,
+    pub update_download_error: Option<String>,
     pub update_status: String,
     pub update_relay_status: Option<String>,
     pub update_last_check: Option<String>,
@@ -266,6 +278,7 @@ impl ShanchuanApp {
         let update_store = UpdateStore::new(&data_root);
         let update_cancel = Arc::new(AtomicBool::new(false));
         let update_state = update_store.load_state();
+        let update_skipped_version = update_state.skipped_version.clone();
         let update_last_check = update_state
             .last_checked_at
             .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string());
@@ -334,8 +347,14 @@ impl ShanchuanApp {
             last_receive_error_logged: None,
             update_store,
             update_checking: false,
+            update_downloading: false,
+            update_background_download: false,
+            show_update_dialog: false,
+            update_discovered: None,
             update_candidate,
+            update_skipped_version,
             update_download: None,
+            update_download_error: None,
             update_status,
             update_relay_status,
             update_last_check,
@@ -802,8 +821,182 @@ impl ShanchuanApp {
         self.active_token.is_some() || !self.queue.is_empty() || self.receive_checking
     }
 
+    pub fn has_new_version(&self) -> bool {
+        self.update_discovered.is_some() || self.update_candidate.is_some()
+    }
+
+    pub fn active_new_version(&self) -> Option<&str> {
+        self.update_discovered
+            .as_ref()
+            .map(|d| d.manifest.version.as_str())
+            .or_else(|| {
+                self.update_candidate
+                    .as_ref()
+                    .map(|c| c.manifest.version.as_str())
+            })
+    }
+
+    pub fn active_release_notes(&self) -> &str {
+        self.update_discovered
+            .as_ref()
+            .map(|d| d.manifest.release_notes.as_str())
+            .or_else(|| {
+                self.update_candidate
+                    .as_ref()
+                    .map(|c| c.manifest.release_notes.as_str())
+            })
+            .unwrap_or("")
+            .trim()
+    }
+
+    pub fn is_current_update_ready(&self) -> bool {
+        match (self.active_new_version(), self.update_candidate.as_ref()) {
+            (Some(ver), Some(cand)) => {
+                cand.manifest.version == ver && !self.update_downloading
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_current_update_skipped(&self) -> bool {
+        match (self.active_new_version(), self.update_skipped_version.as_deref()) {
+            (Some(ver), Some(skipped)) => ver == skipped,
+            _ => false,
+        }
+    }
+
+    pub fn should_show_update_banner(&self) -> bool {
+        self.has_new_version() && !self.show_update_dialog && !self.is_current_update_skipped()
+    }
+
+    pub fn skip_current_update(&mut self) {
+        let Some(ver) = self.active_new_version().map(|s| s.to_string()) else {
+            return;
+        };
+        self.update_skipped_version = Some(ver.clone());
+        let _ = self.update_store.set_skipped_version(Some(ver));
+        self.show_update_dialog = false;
+        self.update_background_download = false;
+    }
+
+    pub fn open_update_dialog(&mut self) {
+        if !self.has_new_version() {
+            return;
+        }
+        self.update_background_download = false;
+        self.show_update_dialog = true;
+    }
+
+    pub fn move_update_download_to_background(&mut self) {
+        self.show_update_dialog = false;
+        if self.update_downloading {
+            self.update_background_download = true;
+        }
+    }
+
+    pub fn start_update_download(&mut self) {
+        let Some(ver) = self.active_new_version().map(|s| s.to_string()) else {
+            return;
+        };
+        if self.update_skipped_version.as_deref() == Some(ver.as_str()) {
+            self.update_skipped_version = None;
+            let _ = self.update_store.set_skipped_version(None);
+        }
+        self.update_download_error = None;
+        self.update_background_download = false;
+        self.show_update_dialog = true;
+
+        if self.is_current_update_ready() || self.update_downloading {
+            return;
+        }
+        let Some(discovered) = self.update_discovered.clone() else {
+            return;
+        };
+        let lang = self.lang();
+        let Ok(verifier) = UpdateManifestVerifier::default_embedded(lang) else {
+            self.update_download_error = Some(tr(lang, "err.update_invalid_public_key"));
+            return;
+        };
+
+        self.update_downloading = true;
+        self.update_download = Some(UpdateDownloadProgress {
+            version: discovered.manifest.version.clone(),
+            asset_name: discovered.asset.name.clone(),
+            downloaded_bytes: 0,
+            total_bytes: discovered.asset.size,
+            is_verifying: false,
+        });
+        self.update_status = tr_fmt(
+            lang,
+            "update.status_downloading",
+            &[
+                &discovered.manifest.version,
+                &format_bytes(0),
+                &format_bytes(discovered.asset.size),
+            ],
+        );
+
+        let store = self.update_store.clone();
+        let settings = self.settings.clone();
+        let password = self.password.clone();
+        let relay_token = self.relay_token.clone();
+        let mode = settings.network_mode;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_cancel = Arc::clone(&cancel);
+        let tx = self.event_tx.clone();
+
+        thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let res = download_discovered_update(
+                &store,
+                &discovered,
+                &verifier,
+                &settings,
+                &password,
+                &cancel,
+                lang,
+                move |p| {
+                    let _ = tx_prog.send(WorkerEvent::UpdateProgress(p));
+                },
+            );
+            match res {
+                Ok(verified) => {
+                    let mut relayed_version = None;
+                    let mut relay_error = None;
+                    if mode == NetworkMode::External {
+                        match relay_update_to_ftp(
+                            &store,
+                            &verified,
+                            &verifier,
+                            &settings,
+                            &password,
+                            &relay_token,
+                            &cancel,
+                            lang,
+                        ) {
+                            Ok(_) => relayed_version = Some(verified.manifest.version.clone()),
+                            Err(err) => relay_error = Some(err),
+                        }
+                    }
+                    let _ = tx.send(WorkerEvent::UpdateDownloadDone {
+                        result: Ok(Box::new(verified)),
+                        relayed_version,
+                        relay_error,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(WorkerEvent::UpdateDownloadDone {
+                        result: Err(err),
+                        relayed_version: None,
+                        relay_error: None,
+                    });
+                }
+            }
+        });
+    }
+
     pub fn trigger_update_check(&mut self, manual: bool) {
-        if self.update_checking || self.update_install_pending {
+        if self.update_checking || self.update_downloading || self.update_install_pending {
             return;
         }
         let lang = self.lang();
@@ -821,7 +1014,6 @@ impl ShanchuanApp {
         };
 
         self.update_checking = true;
-        self.update_download = None;
         self.update_status = tr(lang, "update.status_checking");
         self.last_update_poll_instant = Instant::now();
 
@@ -835,101 +1027,98 @@ impl ShanchuanApp {
         let tx = self.event_tx.clone();
         let current_version = env!("CARGO_PKG_VERSION").to_string();
 
-        thread::spawn(move || {
-            let tx_prog = tx.clone();
-            match mode {
-                NetworkMode::Internal => {
-                    let res = receive_internal_update(
+        thread::spawn(move || match mode {
+            NetworkMode::Internal => {
+                let res = discover_internal_update(
+                    &store,
+                    &verifier,
+                    &current_version,
+                    &settings,
+                    &password,
+                    &cancel,
+                    lang,
+                );
+                match res {
+                    Ok(found) => {
+                        let _ = tx.send(WorkerEvent::UpdateCheckDone {
+                            manual,
+                            mode,
+                            discovered: found.map(Box::new),
+                            candidate: existing_candidate.map(Box::new),
+                            relayed_version: None,
+                            relay_error: None,
+                            check_error: None,
+                        });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(WorkerEvent::UpdateCheckDone {
+                            manual,
+                            mode,
+                            discovered: None,
+                            candidate: existing_candidate.map(Box::new),
+                            relayed_version: None,
+                            relay_error: None,
+                            check_error: Some(err),
+                        });
+                    }
+                }
+            }
+            NetworkMode::External => {
+                let mut discovered = None;
+                let mut check_error = None;
+                let state = store.load_state();
+                if manual || state.is_external_check_due(Local::now(), Utc::now()) {
+                    match discover_external_github_update(
                         &store,
                         &verifier,
                         &current_version,
                         &settings,
-                        &password,
                         &cancel,
                         lang,
-                        move |p| {
-                            let _ = tx_prog.send(WorkerEvent::UpdateProgress(p));
-                        },
-                    );
-                    match res {
-                        Ok(found) => {
-                            let _ = tx.send(WorkerEvent::UpdateCheckDone {
-                                manual,
-                                mode,
-                                candidate: found.or(existing_candidate).map(Box::new),
-                                relayed_version: None,
-                                relay_error: None,
-                                check_error: None,
-                            });
-                        }
-                        Err(err) => {
-                            let _ = tx.send(WorkerEvent::UpdateCheckDone {
-                                manual,
-                                mode,
-                                candidate: existing_candidate.map(Box::new),
-                                relayed_version: None,
-                                relay_error: None,
-                                check_error: Some(err),
-                            });
-                        }
+                    ) {
+                        Ok(found) => discovered = found,
+                        Err(err) => check_error = Some(err),
                     }
                 }
-                NetworkMode::External => {
-                    let mut candidate = existing_candidate;
-                    let mut check_error = None;
-                    let state = store.load_state();
-                    if manual || state.is_external_check_due(Local::now(), Utc::now()) {
-                        match check_external_github_update(
-                            &store,
-                            &verifier,
-                            &current_version,
-                            &settings,
-                            &cancel,
-                            lang,
-                            move |p| {
-                                let _ = tx_prog.send(WorkerEvent::UpdateProgress(p));
-                            },
-                        ) {
-                            Ok(Some(found)) => candidate = Some(found),
-                            Ok(None) => {}
-                            Err(err) => check_error = Some(err),
-                        }
-                    }
 
-                    let mut relayed_version = None;
-                    let mut relay_error = None;
-                    if let Some(ref verified) = candidate {
-                        match relay_update_to_ftp(
-                            &store,
-                            verified,
-                            &verifier,
-                            &settings,
-                            &password,
-                            &relay_token,
-                            &cancel,
-                            lang,
-                        ) {
-                            Ok(_) => relayed_version = Some(verified.manifest.version.clone()),
-                            Err(err) => relay_error = Some(err),
-                        }
+                let mut relayed_version = None;
+                let mut relay_error = None;
+                if let Some(ref verified) = existing_candidate {
+                    match relay_update_to_ftp(
+                        &store,
+                        verified,
+                        &verifier,
+                        &settings,
+                        &password,
+                        &relay_token,
+                        &cancel,
+                        lang,
+                    ) {
+                        Ok(_) => relayed_version = Some(verified.manifest.version.clone()),
+                        Err(err) => relay_error = Some(err),
                     }
-
-                    let _ = tx.send(WorkerEvent::UpdateCheckDone {
-                        manual,
-                        mode,
-                        candidate: candidate.map(Box::new),
-                        relayed_version,
-                        relay_error,
-                        check_error,
-                    });
                 }
-                NetworkMode::Unconfigured => {}
+
+                let _ = tx.send(WorkerEvent::UpdateCheckDone {
+                    manual,
+                    mode,
+                    discovered: discovered.map(Box::new),
+                    candidate: existing_candidate.map(Box::new),
+                    relayed_version,
+                    relay_error,
+                    check_error,
+                });
             }
+            NetworkMode::Unconfigured => {}
         });
     }
 
     pub fn request_install_update(&mut self, ctx: &egui::Context) {
-        if self.update_candidate.is_none() || self.update_checking || self.update_install_pending {
+        if self.update_candidate.is_none()
+            || self.update_checking
+            || self.update_downloading
+            || self.update_install_pending
+        {
             return;
         }
         let lang = self.lang();
@@ -1583,27 +1772,38 @@ impl ShanchuanApp {
                 WorkerEvent::UpdateCheckDone {
                     manual,
                     mode,
+                    discovered,
                     candidate,
                     relayed_version,
                     relay_error,
                     check_error,
                 } => {
                     self.update_checking = false;
-                    self.update_download = None;
-                    self.update_last_check = Some(Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+                    self.update_last_check =
+                        Some(Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
 
-                    let prev_ver = self
-                        .update_candidate
-                        .as_ref()
-                        .map(|c| c.manifest.version.clone());
+                    let prev_ver = self.active_new_version().map(|s| s.to_string());
+                    let discovered = discovered.map(|b| *b);
                     let candidate = candidate.map(|b| *b);
+                    if discovered.is_some() {
+                        self.update_discovered = discovered.clone();
+                    }
                     self.update_candidate = candidate.clone();
 
-                    if let Some(ref cand) = candidate {
-                        if prev_ver.as_deref() != Some(cand.manifest.version.as_str()) {
+                    if manual {
+                        if let Some(ver) = self.active_new_version().map(|s| s.to_string()) {
+                            if self.update_skipped_version.as_deref() == Some(ver.as_str()) {
+                                self.update_skipped_version = None;
+                                let _ = self.update_store.set_skipped_version(None);
+                            }
+                        }
+                    }
+
+                    if let Some(ver) = self.active_new_version().map(|s| s.to_string()) {
+                        if prev_ver.as_deref() != Some(ver.as_str()) {
                             self.push_log(
                                 TransferLogLevel::Success,
-                                tr_fmt(lang, "log.update_found", &[&cand.manifest.version]),
+                                tr_fmt(lang, "log.update_found", &[&ver]),
                             );
                         }
                     }
@@ -1616,6 +1816,14 @@ impl ShanchuanApp {
                                 tr_fmt(lang, "log.update_failed", &[&err]),
                             );
                         }
+                    } else if self.is_current_update_ready() {
+                        if let Some(ref cand) = candidate {
+                            self.update_status =
+                                tr_fmt(lang, "update.status_ready", &[&cand.manifest.version]);
+                        }
+                    } else if let Some(ref disc) = self.update_discovered {
+                        self.update_status =
+                            tr_fmt(lang, "update.status_available", &[&disc.manifest.version]);
                     } else if let Some(ref cand) = candidate {
                         self.update_status =
                             tr_fmt(lang, "update.status_ready", &[&cand.manifest.version]);
@@ -1640,6 +1848,48 @@ impl ShanchuanApp {
                             self.push_log(
                                 TransferLogLevel::Info,
                                 tr_fmt(lang, "log.update_relayed", &[&ver]),
+                            );
+                        }
+                    }
+                }
+                WorkerEvent::UpdateDownloadDone {
+                    result,
+                    relayed_version,
+                    relay_error,
+                } => {
+                    self.update_downloading = false;
+                    self.update_download = None;
+                    self.update_background_download = false;
+                    match result {
+                        Ok(verified_box) => {
+                            let verified = *verified_box;
+                            let ver = verified.manifest.version.clone();
+                            self.update_candidate = Some(verified);
+                            self.update_download_error = None;
+                            self.update_status = tr_fmt(lang, "update.status_ready", &[&ver]);
+                            self.push_log(
+                                TransferLogLevel::Success,
+                                tr_fmt(lang, "log.update_found", &[&ver]),
+                            );
+                            if let Some(err) = relay_error {
+                                let msg = tr_fmt(lang, "update.relay_failed", &[&err]);
+                                self.update_relay_status = Some(msg.clone());
+                                self.push_log(TransferLogLevel::Warning, msg);
+                            } else if let Some(relayed) = relayed_version {
+                                self.update_relay_status =
+                                    Some(tr_fmt(lang, "update.relay_relayed", &[&relayed]));
+                                self.push_log(
+                                    TransferLogLevel::Info,
+                                    tr_fmt(lang, "log.update_relayed", &[&relayed]),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            self.update_download_error = Some(err.clone());
+                            self.update_status = tr_fmt(lang, "update.status_failed", &[&err]);
+                            self.push_log(
+                                TransferLogLevel::Warning,
+                                tr_fmt(lang, "log.update_failed", &[&err]),
                             );
                         }
                     }
@@ -1673,12 +1923,17 @@ impl ShanchuanApp {
         }
 
         // 5. Execute user-approved update as soon as active business transfers/receives become idle
-        if self.update_install_pending && !self.is_business_busy() && !self.update_checking {
+        if self.update_install_pending
+            && !self.is_business_busy()
+            && !self.update_checking
+            && !self.update_downloading
+        {
             self.perform_verified_update_and_restart(ctx);
         }
 
         // 6. Periodic background signed update checks (Internal: FTP read-only every 5m; External: daily 01:00 + relay)
         if !self.update_checking
+            && !self.update_downloading
             && !self.update_install_pending
             && !self.is_business_busy()
             && self.settings.network_mode != NetworkMode::Unconfigured

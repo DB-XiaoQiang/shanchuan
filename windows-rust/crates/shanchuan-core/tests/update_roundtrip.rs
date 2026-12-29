@@ -14,9 +14,10 @@ use serde_json::json;
 use shanchuan_core::i18n::Language;
 use shanchuan_core::models::{AppSettings, NetworkMode};
 use shanchuan_core::updater::{
-    apply_verified_update_to_exe, cleanup_old_update_binaries, receive_internal_update,
-    relay_update_to_ftp, sha256_bytes_hex, ReleaseVersion, UpdateManifestVerifier, UpdateStore,
-    DEFAULT_PUBLIC_KEY_PEM, MANIFEST_NAME, RUST_ASSET_KIND, RUST_EXECUTABLE_NAME, SIGNATURE_NAME,
+    apply_verified_update_to_exe, cleanup_old_update_binaries, discover_internal_update,
+    download_discovered_update, receive_internal_update, relay_update_to_ftp, sha256_bytes_hex,
+    ReleaseVersion, UpdateManifestVerifier, UpdateStore, DEFAULT_PUBLIC_KEY_PEM, MANIFEST_NAME,
+    RUST_ASSET_KIND, RUST_EXECUTABLE_NAME, SIGNATURE_NAME,
 };
 use tempfile::tempdir;
 use zip::write::SimpleFileOptions;
@@ -509,4 +510,120 @@ fn full_external_relay_to_ftp_intranet_readonly_receive_and_atomic_exe_swap() {
     )
     .is_err());
     assert_eq!(fs::read(&exe_path).unwrap(), new_exe_payload);
+}
+
+#[test]
+fn two_stage_internal_discover_skip_and_download_with_progress() {
+    let ftp = MockUpdateFtp::start(&["/share"]);
+    let (signing_key, pub_pem) = make_test_signing_key();
+    let verifier = UpdateManifestVerifier::from_pem(&pub_pem, Language::ZhHans).unwrap();
+    let work = tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+
+    // Stage a signed 0.3.2 update on the shared FTP.
+    let new_exe = [b"MZ-SHANCHUAN-0.3.2-".as_slice(), &vec![0xCDu8; 64 * 1024]].concat();
+    let staged_zip = work.path().join("Shanchuan-rust-win-x64.zip");
+    create_rust_zip(&staged_zip, &new_exe);
+    let zip_bytes = fs::read(&staged_zip).unwrap();
+    let (manifest_bytes, sig_bytes) = sign_manifest(
+        &signing_key,
+        "0.3.2",
+        "1. 新增极简版本指示与顶部更新提示条\n2. 支持跳过此版本与后台下载",
+        "Shanchuan-rust-win-x64.zip",
+        &zip_bytes,
+    );
+
+    let ext_store = UpdateStore::new(&work.path().join("ext-data"));
+    let verified_ext = ext_store
+        .commit_verified_bundle(
+            &manifest_bytes,
+            &sig_bytes,
+            &staged_zip,
+            &verifier,
+            &cancel,
+            Language::ZhHans,
+        )
+        .unwrap();
+    let settings = AppSettings {
+        host: "127.0.0.1".to_string(),
+        port: ftp.port,
+        username: "tester".to_string(),
+        directory: "/share".to_string(),
+        network_mode: NetworkMode::External,
+        ..Default::default()
+    };
+    assert!(relay_update_to_ftp(
+        &ext_store,
+        &verified_ext,
+        &verifier,
+        &settings,
+        "secret",
+        "",
+        &cancel,
+        Language::ZhHans,
+    )
+    .unwrap());
+
+    // 1. Stage 1: discover_internal_update fetches & verifies only manifest+sig (not ZIP).
+    let int_store = UpdateStore::new(&work.path().join("int-data"));
+    let int_settings = AppSettings {
+        network_mode: NetworkMode::Internal,
+        ..settings
+    };
+    let discovered = discover_internal_update(
+        &int_store,
+        &verifier,
+        "0.2.5",
+        &int_settings,
+        "secret",
+        &cancel,
+        Language::ZhHans,
+    )
+    .unwrap()
+    .expect("should discover signed 0.3.2 update");
+    assert_eq!(discovered.manifest.version, "0.3.2");
+    assert!(discovered.manifest.release_notes.contains("后台下载"));
+    assert_eq!(discovered.asset.size, zip_bytes.len() as u64);
+    assert!(
+        int_store
+            .load_verified_candidate("0.2.5", &verifier, &cancel, Language::ZhHans)
+            .unwrap()
+            .is_none(),
+        "发现阶段不应提前下载 ZIP 缓存"
+    );
+
+    // 2. Persist skipped_version cleanly across reloads.
+    int_store
+        .set_skipped_version(Some("0.3.2".to_string()))
+        .unwrap();
+    assert_eq!(
+        int_store.load_state().skipped_version.as_deref(),
+        Some("0.3.2")
+    );
+    int_store.set_skipped_version(None).unwrap();
+    assert!(int_store.load_state().skipped_version.is_none());
+
+    // 3. Stage 2: user clicks Update -> download_discovered_update streams progress, verifies & caches.
+    let mut progress_events = Vec::new();
+    let verified = download_discovered_update(
+        &int_store,
+        &discovered,
+        &verifier,
+        &int_settings,
+        "secret",
+        &cancel,
+        Language::ZhHans,
+        |p| progress_events.push(p),
+    )
+    .unwrap();
+    assert_eq!(verified.manifest.version, "0.3.2");
+    assert!(progress_events.iter().any(|p| !p.is_verifying));
+    assert!(progress_events.iter().any(|p| p.is_verifying));
+
+    let restored = int_store
+        .load_verified_candidate("0.2.5", &verifier, &cancel, Language::ZhHans)
+        .unwrap()
+        .expect("下载完成后应持久化为已验签候选版本");
+    assert_eq!(restored.manifest.version, "0.3.2");
+    assert_eq!(ftp.state.lock().unwrap().delete_count, 0);
 }

@@ -29,10 +29,11 @@ struct RootView: View {
                 Text(model.runtimeProfile.isUpdateTest ? L10n.text("独立测试通道 · 不连接 FTP") : L10n.text("本机历史 · 快捷键投递"))
                     .font(.caption).foregroundStyle(.secondary)
                 if let error = model.runtimeProfile.configurationError { Text(error).font(.caption).foregroundStyle(.red) }
-                UpdateStatusPanel(updates: updates, enabled: model.runtimeProfile.updatesEnabled)
+                SidebarVersionFooter(updates: updates, enabled: model.runtimeProfile.updatesEnabled)
             }.padding()
         } detail: {
             VStack(spacing: 0) {
+                UpdateAvailableBanner(updates: updates, enabled: model.runtimeProfile.updatesEnabled)
                 if model.runtimeProfile.isUpdateTest {
                     Text(L10n.text("独立更新测试：仅用于 0.1.3 → 0.1.4。设置、历史和更新缓存与正式应用分开；普通传输、剪贴板操作、全局快捷键和系统通知均停用。"))
                         .font(.callout).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading).padding(12)
@@ -41,7 +42,7 @@ struct RootView: View {
                 switch navigation.page {
                 case .history: history
                 case .logs: TransferLogsView(model: model)
-                case .settings: SettingsView(model: model, session: settings).padding(20).accessibilityIdentifier("settings-page")
+                case .settings: SettingsView(model: model, session: settings, updates: updates, updatesEnabled: model.runtimeProfile.updatesEnabled).padding(20).accessibilityIdentifier("settings-page")
                 case .about: about
                 }
                 Divider()
@@ -80,6 +81,10 @@ struct RootView: View {
             Button(L10n.text("取消"), role: .cancel) {}
             Button(L10n.text("清空记录"), role: .destructive) { model.clearHistory() }
         } message: { Text(L10n.text("会删除本应用保存的文本和图片记录。原始文件不会删除。")) }
+        .sheet(isPresented: $updates.isUpdateDialogPresented) {
+            UpdateProgressSheet(updates: updates)
+                .environment(\.locale, appLanguage.language.locale)
+        }
     }
     private var history: some View {
         VStack(spacing: 0) {

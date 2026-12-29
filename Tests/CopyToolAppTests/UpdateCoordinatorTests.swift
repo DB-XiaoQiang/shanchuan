@@ -53,21 +53,26 @@ private actor UpdateFixtureRelay {
 private actor UpdateFixtureDownload {
     let responses: [String: Data]
     let root: URL
-    private var waiting: CheckedContinuation<Void, Never>?
+    private var waiting: [CheckedContinuation<Void, Never>] = []
     private var released = false
     private var lateProgress: (@Sendable (Int64) -> Void)?
     init(responses: [String: Data], root: URL) { self.responses = responses; self.root = root }
     func load(_ url: URL, maximum: Int64, progress: @escaping @Sendable (Int64) -> Void) async throws -> URL {
         lateProgress = progress
         progress(maximum / 2)
-        if !released { await withCheckedContinuation { waiting = $0 } }
+        if !released { await withCheckedContinuation { waiting.append($0) } }
         let bytes = try XCTUnwrap(responses[url.lastPathComponent])
         let file = root.appendingPathComponent(UUID().uuidString)
         try bytes.write(to: file)
         progress(Int64(bytes.count))
         return file
     }
-    func resume() { released = true; waiting?.resume(); waiting = nil }
+    func resume() {
+        released = true
+        let pending = waiting
+        waiting = []
+        for continuation in pending { continuation.resume() }
+    }
     func sendLateProgress() { lateProgress?(Int64.max) }
 }
 
@@ -536,5 +541,75 @@ final class UpdateCoordinatorTests: XCTestCase {
         XCTAssertFalse(coordinator.canCheck)
         XCTAssertFalse(coordinator.canInstall)
         XCTAssertTrue(coordinator.status.contains("测试更新目标配置无效"))
+    }
+
+    @MainActor func testTwoStageDiscoverySkipAndBackgroundDownloadFlow() async throws {
+        let sample = try fixture(), root = try temporaryRoot()
+        let network = UpdateFixtureNetwork(responses: sample.responses)
+        let downloader = UpdateFixtureDownload(responses: sample.responses, root: root)
+        var installs = 0
+
+        // 1. Discover verified update without auto-downloading the macOS binary.
+        let coordinator = UpdateCoordinator(root: root, currentVersion: "0.3.0", publicKey: sample.key,
+            autoDownloadMacAssets: false,
+            dataLoader: { try await network.load($0, maximum: $1) })
+        coordinator.install = { _ in installs += 1; return true }
+        await coordinator.checkNow()
+
+        XCTAssertTrue(coordinator.hasNewVersion)
+        XCTAssertEqual(coordinator.activeNewVersion, "0.4.0")
+        XCTAssertEqual(coordinator.activeReleaseNotes, "合成更新说明")
+        XCTAssertTrue(coordinator.shouldShowTopBanner)
+        XCTAssertFalse(coordinator.canInstall, "用户尚未点击更新，不应提前进入可安装状态")
+        let initialUrls = await network.urls()
+        XCTAssertFalse(initialUrls.contains { $0.contains("Shanchuan-macos-arm64.zip") },
+                       "两阶段检查仅验签清单，点击更新后才下载 macOS 包")
+
+        // 2. Skip this version persists across app restart and suppresses top banner.
+        coordinator.skipCurrentUpdate()
+        XCTAssertTrue(coordinator.isCurrentUpdateSkipped)
+        XCTAssertFalse(coordinator.shouldShowTopBanner)
+        XCTAssertFalse(coordinator.isUpdateDialogPresented)
+
+        let restored = UpdateCoordinator(root: root, currentVersion: "0.3.0", publicKey: sample.key,
+            autoDownloadMacAssets: false,
+            dataLoader: { try await network.load($0, maximum: $1) },
+            assetDownloader: { try await downloader.load($0, maximum: $1, progress: $2) })
+        restored.install = { _ in installs += 1; return true }
+        restored.start()
+        XCTAssertTrue(restored.hasNewVersion)
+        XCTAssertEqual(restored.activeNewVersion, "0.4.0")
+        XCTAssertEqual(restored.skippedVersion, "0.4.0")
+        XCTAssertTrue(restored.isCurrentUpdateSkipped)
+        XCTAssertFalse(restored.shouldShowTopBanner, "跳过此版本后重启不应再次弹出提示条")
+
+        // 3. Clicking "更新" opens download modal, un-skips version, and allows switching to background download.
+        restored.startUpdateDownload()
+        for _ in 0..<100 {
+            if restored.isDownloadingUpdate && (restored.downloadProgress?.downloadedBytes ?? 0) > 0 { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(restored.isUpdateDialogPresented)
+        XCTAssertTrue(restored.isDownloadingUpdate)
+        XCTAssertNil(restored.skippedVersion)
+        XCTAssertFalse(restored.canInstall)
+
+        restored.moveDownloadToBackground()
+        XCTAssertFalse(restored.isUpdateDialogPresented)
+        XCTAssertTrue(restored.isBackgroundDownloading)
+        XCTAssertTrue(restored.shouldShowTopBanner, "后台下载时顶部横幅应展示下载进度与查看进度入口")
+
+        // 4. Download finishes cleanly in background and becomes ready for "更新并重启".
+        await downloader.resume()
+        for _ in 0..<100 {
+            if !restored.isDownloadingUpdate && restored.canInstall { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertFalse(restored.isDownloadingUpdate)
+        XCTAssertFalse(restored.isBackgroundDownloading)
+        XCTAssertEqual(restored.candidateVersion, "0.4.0")
+        XCTAssertTrue(restored.canInstall)
+        XCTAssertTrue(restored.shouldShowTopBanner, "后台下载完成后顶部提示条应提示更新并重启")
+        XCTAssertEqual(installs, 0, "下载完成不得在未点击更新并重启时自动安装")
     }
 }

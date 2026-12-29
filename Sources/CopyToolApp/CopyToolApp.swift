@@ -25,7 +25,7 @@ struct CopyToolApp: App {
         _model = StateObject(wrappedValue: AppModel(runtimeProfile: profile))
         _updater = StateObject(wrappedValue: AppUpdater(channel: profile.updateChannel))
         _updates = StateObject(wrappedValue: UpdateCoordinator(root: profile.isUpdateTest ? profile.dataRoot : nil,
-            channel: profile.updateChannel))
+            channel: profile.updateChannel, autoDownloadMacAssets: false))
     }
     var body: some Scene {
         Window(runtimeProfile.applicationName, id: "main") {
