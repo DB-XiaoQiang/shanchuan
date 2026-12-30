@@ -17,7 +17,7 @@ jobs:
       - name: 发行清单和发布门禁测试
         run: python3 -m unittest discover -s Tests/Release -p 'test_*.py'
   macos:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
         with:
